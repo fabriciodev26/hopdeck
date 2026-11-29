@@ -19,13 +19,16 @@ const rubric = {
   h: ['4K decode (slower format)', 'ms', 50, 250, 1000, 10],
 };
 
+const USAGE = 'Usage: node scripts/bench.js [--quick] [--sessions N] [--only a,b,...] [--out file.json]';
+
 function options(args) {
   const opt = { quick: false, only: Object.keys(rubric), out: 'bench-results.json' };
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
+    if (flag === '--help' || flag === '-h') { console.log(USAGE); process.exit(0); }
     if (flag === '--quick') { opt.quick = true; continue; }
     if (!['--sessions', '--only', '--out'].includes(flag) || !args[i + 1] || args[i + 1].startsWith('--')) {
-      throw new Error('Usage: node scripts/bench.js [--quick] [--sessions N] [--only a,b,...] [--out file.json]');
+      console.error(USAGE); process.exit(2);
     }
     const value = args[++i];
     if (flag === '--sessions') opt.sessions = Number(value);
@@ -38,6 +41,7 @@ function options(args) {
   return opt;
 }
 
+const WAIT_MS = Number(process.env.HOPDECK_BENCH_TIMEOUT_MS) || 20000;
 const fmt = (n) => n.toFixed(2);
 const pct = (values, p) => [...values].sort((a, b) => a - b)[Math.ceil(values.length * p) - 1];
 const cpuPercent = (windows) => windows.reduce((n, s) => n + s.cpu.user + s.cpu.system, 0) /
@@ -53,7 +57,7 @@ function screen(h, pattern, input) {
     const event = h.term.onWriteParsed(check);
     const timer = setTimeout(() => {
       event.dispose(); reject(new Error(`Timed out waiting for ${pattern}\n${h.screen()}`));
-    }, 20000);
+    }, WAIT_MS);
     if (input) h.write(input);
     check();
   });
@@ -62,13 +66,22 @@ function screen(h, pattern, input) {
 const readProfile = (file) => fs.readFileSync(file, 'utf8').split('\n').slice(0, -1).map((line) => JSON.parse(line));
 const periodic = (rows, ev = 'sample') => rows.filter((row) => row.ev === ev && row.reason === 'interval');
 
-async function until(read, label, timeout = 20000) {
+async function until(read, label, timeout = WAIT_MS) {
   const end = performance.now() + timeout;
   for (;;) {
     const value = read();
     if (value) return value;
     if (performance.now() >= end) throw new Error(`Timed out waiting for ${label}`);
     await sleep(25);
+  }
+}
+
+// F1 can be lost while a chat streams (an escape sequence split across reads), so retry it a few times.
+async function backToList(h) {
+  for (let attempt = 1; ; attempt++) {
+    h.write('\x1bOP');
+    try { return await until(() => /\[q\] salir/.test(h.screen()), 'the list after F1', 3000); }
+    catch (err) { if (attempt === 4) throw new Error(`${err.message}\n${h.screen()}`); }
   }
 }
 
@@ -87,7 +100,7 @@ async function hub(root, name, fixture, task, { stream = false, reload, cache, e
   try {
     const visible = await screen(h, empty ? /1 proyecto · 0 chats/ : /Bench session 000000/);
     const result = await task(h, read, visible - started);
-    await screen(h, /\[q\] salir/, '\x1bOP');
+    await backToList(h);
     h.write('q');
     await until(() => h.exited, 'Hopdeck to exit');
     return { result, log: read() };
