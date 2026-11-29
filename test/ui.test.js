@@ -766,6 +766,7 @@ test('búsqueda en el contenido: si ningún título coincide, se busca sola dent
     assert.doesNotMatch(h.lines().slice(2, 12).join('\n'), /Sesión dos/, 'y la que no la menciona, no');
     assert.match(h.lines().slice(2, 12).join('\n'), /⌕/, 'marcada con ⌕: coincide dentro del texto, no en el título');
     h.write('\x1b');
+    await h.waitGone(/⌕ zanahoria/, 'Esc limpia la búsqueda antes del siguiente atajo');
     // con coincidencias en los títulos no se rastrea el contenido; Tab sí lo pide
     h.write('/'); await h.sleep(150); h.write('sesion');
     await h.waitFor(/2 resultados/, '«sesion» (sin tilde) encuentra «Sesión uno» y «Sesión dos»');
@@ -806,5 +807,36 @@ test('búsqueda: un clic en la fila de arriba de la lista empieza a buscar', opt
     await h.waitFor(/⌕ ▏/, 'caja de búsqueda abierta, con el cursor');
     h.write('uno');
     await h.waitFor(/1 resultado/, 'se escribe directamente');
+  } finally { await h.close(); }
+});
+
+test('F1 split across writes returns focus to the list while the chat streams', opts, async () => {
+  const root = tmp('hopdeck-ui-split-f1-'), fx = makeFixture(root, [alpha()]);
+  const h = launchHub({ root, fx, cwd: fx.cwds.alpha, env: { FAKE_STREAM: '1', FAKE_MODE: 'mouse' } });
+  try {
+    await h.waitFor(/Sesión uno/, 'lista de proyectos');
+    h.write('n');
+    await h.waitFor(/stream \d+/, 'salida continua del chat');
+    await h.waitFor(/\[F1\] lista/, 'foco en el chat');
+    h.write('\x1b'); await h.sleep(5); h.write('OP');
+    await h.waitFor(/\[Ctrl\+P\] saltar/, 'F1 devuelve el foco a la lista');
+    h.write('\x1bOQHOPDECK_TEST_STOP_STREAM\rprobe\r');
+    await h.waitFor(/eco: probe/, 'el chat recibe texto al volver con F2');
+    assert.doesNotMatch(h.screen(), /eco: .*OP/);
+  } finally { await h.close(); }
+});
+
+test('full screen ignores Alt+x and handles a lone Esc', opts, async () => {
+  const root = tmp('hopdeck-ui-alt-'), fx = makeFixture(root, [alpha()]);
+  const h = launchHub({ root, fx, cwd: fx.cwds.alpha, env: { HOPDECK_NOEMBED: '1', HOPDECK_NOTMUX: '1' } });
+  try {
+    await h.waitFor(/Sesión uno/, 'lista a pantalla completa');
+    h.write('\x1bx/');
+    await h.waitFor(/│ \/ .*Tab/, 'Alt+x mantiene abierta la lista y / activa la búsqueda');
+    h.write('alpha');
+    await h.waitFor(/│ \/ alpha/, 'búsqueda activa');
+    h.write('\x1b');
+    await h.waitGone(/│ \/ alpha/, 'Esc sale de la búsqueda');
+    assert.equal(h.exited, false);
   } finally { await h.close(); }
 });

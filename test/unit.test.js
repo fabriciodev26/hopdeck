@@ -1278,3 +1278,140 @@ test('Opening an exported Windows file passes shell metacharacters directly to E
   hd.openExternal(target, { platform: 'win32', env: {}, spawn });
   assert.deepEqual(calls, [['explorer.exe', [target], { stdio: 'ignore', detached: true, windowsHide: true, shell: false }]]);
 });
+
+test('input: split terminal sequences and UTF-8 at every byte boundary', () => {
+  const { createInput } = require('../lib/input');
+  for (const token of [
+    '\x1bOP', '\x1b[15~', '\x1b[[A', '\x1b[<65;12;40M', '\x1b[<0;12;40m', '\x1b[I', '\x1b[O',
+    '\x1b[200~é🙂\r\n第二行\x1b[A\x1bOP\x1b[201~', '\x1b[99;9u', '\x1b]52;c;YQ==\x07',
+    '\x1b]10;rgb:ff/00/11\x1b\\', '\x1bP1$r0m\x1b\\', '\x1b[?1;4c', '\x1b[6;20;10t', 'é', '🙂', '漢',
+  ]) {
+    const bytes = Buffer.from(token);
+    for (let i = 1; i < bytes.length; i++) {
+      const input = createInput();
+      assert.deepEqual(input.feed(bytes.subarray(0, i)), [], JSON.stringify([token, i]));
+      assert.deepEqual(input.feed(bytes.subarray(i)), [token], JSON.stringify([token, i]));
+    }
+  }
+  const input = createInput();
+  assert.deepEqual(input.feed(Buffer.from('é\x1bOP\x1bx\x1b[15~漢')), ['é', '\x1bOP', '\x1bx', '\x1b[15~', '漢']);
+});
+
+test('input: escape timeout flushes the pending token and unrefs the timer', () => {
+  const { createInput } = require('../lib/input');
+  let fire, unrefs = 0, cancels = 0;
+  const flushed = [];
+  const input = createInput({
+    onFlush: (tokens) => flushed.push(...tokens),
+    setTimer(fn, delay) { assert.equal(delay, 25); fire = fn; return { unref() { unrefs++; } }; },
+    clearTimer() { cancels++; },
+  });
+  assert.deepEqual(input.feed(Buffer.from('\x1b')), []);
+  fire();
+  assert.deepEqual(flushed, ['\x1b']);
+  assert.deepEqual(input.feed(Buffer.from('\x1b[')), []);
+  assert.deepEqual(input.feed(Buffer.from('O')), ['\x1b[O']);
+  assert.deepEqual(input.feed(Buffer.from('\x1bO')), []);
+  fire();
+  assert.deepEqual(flushed, ['\x1b', '\x1bO']);
+  assert.equal(unrefs, 3);
+  assert.equal(cancels, 1);
+});
+
+test('clipboard: missing tools fall through Wayland and X11 chains, with honest OSC 52 status', async () => {
+  const { EventEmitter } = require('node:events');
+  const { copyText } = require('../lib/clipboard');
+  for (const wayland of [true, false]) {
+    for (const end of ['xsel', 'osc', 'failed']) {
+      const calls = [], writes = [], osc = end === 'osc';
+      const spawn = (cmd, args) => {
+        calls.push([cmd, args]);
+        const c = new EventEmitter();
+        c.stdin = new EventEmitter(); c.stdin.end = () => queueMicrotask(() => {
+          if (cmd === end) c.emit('exit', 0);
+          else c.emit('error', Object.assign(new Error('missing'), { code: 'ENOENT' }));
+        });
+        return c;
+      };
+      assert.equal(await copyText('é', { platform: 'linux', env: { WAYLAND_DISPLAY: wayland ? 'wayland-0' : '', TERM: osc ? 'foot' : 'dumb' },
+        spawn, wsl: () => false, stdout: { isTTY: true, write: (s) => writes.push(s) } }), end === 'failed' ? 'missing' : 'ok');
+      assert.deepEqual(calls, [...(wayland ? [['wl-copy', []]] : []), ['xclip', ['-selection', 'clipboard']], ['xsel', ['--clipboard', '--input']]]);
+      assert.deepEqual(writes, ['\x1b]52;c;w6k=\x07']); // siempre se envía; solo cuenta como copiado si el terminal lo admite
+    }
+  }
+});
+
+test('tmux: escape literal hashes, parse versions, select mode and isolate sessions', () => {
+  const { escapeTmux, parseTmuxVersion, tmuxMode, tmuxSession } = require('../lib/tmux');
+  assert.equal(escapeTmux('title # #{name} #() ##'), 'title ## ##{name} ##() ####');
+  assert.deepEqual(parseTmuxVersion('tmux 3.3a\n'), { major: 3, minor: 3 });
+  assert.deepEqual(parseTmuxVersion('tmux next-3.4'), { major: 3, minor: 4 });
+  assert.deepEqual(parseTmuxVersion('tmux 2.6'), { major: 2, minor: 6 });
+  assert.equal(parseTmuxVersion('unknown'), null);
+  const mode = (env, version, deps = true) => tmuxMode({ env, tmuxVersion: parseTmuxVersion(version), deps });
+  const request = { HOPDECK_TMUX: '1' };
+  assert.equal(mode({}, 'tmux 3.3a'), 'embedded');
+  assert.equal(mode(request, 'tmux 3.3a'), 'tmux');
+  assert.equal(mode({ ...request, TMUX: '/tmp/tmux/socket' }, 'tmux 3.3a'), 'embedded');
+  assert.equal(mode({ ...request, HOPDECK_EMBED: '1' }, 'tmux 3.3a'), 'embedded');
+  assert.equal(mode(request, 'tmux 2.6'), 'embedded');
+  assert.equal(mode(request, 'tmux 3.0'), 'embedded');
+  assert.equal(mode(request, 'tmux 3.1'), 'tmux');
+  assert.equal(mode({ HOPDECK_TMUX: 'true' }, 'tmux 3.3a'), 'tmux');
+  assert.equal(mode({}, 'tmux 3.3a', false), 'tmux'); // sin node-pty, tmux es la alternativa
+  assert.equal(mode({}, 'tmux 2.6', false), 'full');
+  assert.equal(mode({ TMUX: '/tmp/tmux/socket' }, 'tmux 3.3a', false), 'full');
+  assert.equal(mode({ HOPDECK_NOEMBED: '1' }, 'tmux 3.3a'), 'tmux');
+  assert.equal(mode({ HOPDECK_NOEMBED: '1' }, 'unknown'), 'full');
+  const name = tmuxSession('claude', '/cfg');
+  assert.match(name, /^hopdeck-claude-[\da-f]{8}$/);
+  assert.notEqual(name, tmuxSession('codex', '/cfg'));
+  assert.notEqual(name, tmuxSession('claude', '/other'));
+});
+
+test('RGB downsampling picks the nearest xterm cube or gray ramp color', () => {
+  const { rgbTo256 } = require('../lib/style');
+  assert.equal(rgbTo256(0, 0, 0), 16);
+  assert.equal(rgbTo256(255, 255, 255), 231);
+  assert.equal(rgbTo256(255, 0, 0), 196);
+  assert.equal(rgbTo256(95, 135, 175), 67);
+  assert.equal(rgbTo256(119, 119, 119), 243);
+  assert.equal(rgbTo256(118, 120, 121), 243);
+});
+
+test('targets: macOS Bash login profile and shell configuration directories', () => {
+  const home = '/home/me';
+  const targets = (platform, env, files = []) => hd.targets({ platform, env, home, exists: (file) => files.includes(file) });
+  const bash = { SHELL: '/bin/bash' };
+  assert.deepEqual(targets('darwin', bash), [{ file: path.join(home, '.bash_profile'), kind: 'posix' }]);
+  assert.deepEqual(targets('darwin', bash, [path.join(home, '.bashrc'), path.join(home, '.bash_profile')]), targets('darwin', bash));
+  assert.deepEqual(targets('darwin', bash, [path.join(home, '.bashrc')]), [{ file: path.join(home, '.bashrc'), kind: 'posix' }]);
+  assert.deepEqual(targets('linux', bash), [{ file: path.join(home, '.bashrc'), kind: 'posix' }]);
+  assert.deepEqual(targets('darwin', { SHELL: '/bin/zsh', ZDOTDIR: '/custom/zsh' }), [{ file: path.join('/custom/zsh', '.zshrc'), kind: 'posix' }]);
+  assert.deepEqual(targets('linux', { SHELL: '/bin/fish', XDG_CONFIG_HOME: '/custom/config' }), [{ file: path.join('/custom/config', 'fish/conf.d/hopdeck.fish'), kind: 'fish' }]);
+});
+
+test('samePath: resolve dot components and apply platform case rules', () => {
+  const { samePath } = require('../lib/text');
+  assert.equal(samePath('/tmp/one/../project/', '/tmp/project', 'linux'), true);
+  assert.equal(samePath('/Tmp/A', '/tmp/a', 'linux'), false);
+  assert.equal(samePath('/Tmp/A', '/tmp/a', 'darwin'), true);
+  assert.equal(samePath('C:\\Temp\\A', 'c:/temp/x/../a', 'win32'), true);
+  assert.equal(samePath('C:\\Temp\\A', 'D:\\Temp\\A', 'win32'), false);
+});
+
+test('clipboard: pbcopy receives UTF-8 locale and reports a failed command', async () => {
+  const { EventEmitter } = require('node:events');
+  const { copyText } = require('../lib/clipboard');
+  const calls = [], writes = [];
+  const result = await copyText('é漢🙂', { platform: 'darwin', env: { LC_ALL: 'C', LC_CTYPE: 'C' }, stdout: {}, spawn(...args) {
+    calls.push(args);
+    const c = new EventEmitter();
+    c.stdin = new EventEmitter();
+    c.stdin.end = (text) => { writes.push(text); queueMicrotask(() => c.emit('exit', 1)); };
+    return c;
+  } });
+  assert.deepEqual(calls, [['pbcopy', [], { stdio: ['pipe', 'ignore', 'ignore'], env: { LC_ALL: '', LC_CTYPE: 'UTF-8' } }]]);
+  assert.deepEqual(writes, ['é漢🙂']);
+  assert.equal(result, 'failed');
+});
