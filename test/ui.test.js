@@ -840,3 +840,30 @@ test('full screen ignores Alt+x and handles a lone Esc', opts, async () => {
     assert.equal(h.exited, false);
   } finally { await h.close(); }
 });
+
+test('SIGHUP restores the terminal, removes image exports, and exits with 129', { ...opts, skip: opts.skip || process.platform === 'win32' }, async () => {
+  const root = tmp('hopdeck-ui-hup-'), log = path.join(root, 'opened.log');
+  const png = makePNG(4, 2, () => [255, 0, 0, 255]).toString('base64');
+  const fx = makeFixture(root, [alpha({ first: '[Image #1] mira esta imagen', image: png })]);
+  const h = launchHub({ root, fx, cwd: fx.cwds.alpha, env: { FAKE_PRINT: 'aquí va [Image #1]', HOPDECK_OPEN_LOG: log } });
+  let exit, out = '';
+  h.p.onExit((event) => { exit = event; });
+  h.p.onData((data) => { out += data; });
+  try {
+    await h.waitFor(/Sesión dos/, 'lista');
+    const one = h.find('Sesión uno'); h.mouse(0, 5, one.y); h.mouse(0, 5, one.y, 'm');
+    await h.waitFor(/aquí va \[Image #1\]/, 'chat');
+    const marker = h.find('[Image #1]', 40);
+    h.mouse(0, marker.x + 3, marker.y); h.mouse(0, marker.x + 3, marker.y, 'm');
+    await h.waitFor(/\[Image #1\] abierta en el visor/, 'exportación');
+    const exported = path.dirname(fs.readFileSync(log, 'utf8').trim());
+    assert.ok(fs.existsSync(exported));
+    out = '';
+    process.kill(h.p.pid, 'SIGHUP');
+    for (let i = 0; i < 100 && (!exit || !out.includes('\x1b[?1049l')); i++) await h.sleep(50);
+    assert.equal(exit?.exitCode, 129);
+    for (const mode of [1000, 1002, 1003, 1006, 1004, 1049]) assert.ok(out.includes(`\x1b[?${mode}l`), `reset mode ${mode}`);
+    assert.ok(out.includes('\x1b[?25h'));
+    assert.ok(!fs.existsSync(exported));
+  } finally { await h.close(); }
+});

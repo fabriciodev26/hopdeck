@@ -26,7 +26,7 @@ const { samePath, baseName, tidy, home, shortPath, fold, queryWords, matchWords,
 const hist = require('../lib/history');
 const { CONFIG_DIR, CACHE_FILE, textOf, isType, cacheLoad, cacheSave, readSession, decodeDir, projectDirs, buildProject, beginScan, endScan } = hist;
 const images = require('../lib/images');
-const { urlAt, openUrl } = require('../lib/links');
+const { urlAt, openUrl, spawnOpener } = require('../lib/links');
 const { encodeSixel } = require('../lib/sixel');
 const gitlib = require('../lib/git');
 const deepsearch = require('../lib/deepsearch');
@@ -35,6 +35,7 @@ const { parseKeys, KEYMAP, printable, editBuf, normalizeKeys, isCopyKey } = requ
 const { stripJsonc, wtCtrlV, wtSettingsFile } = require('../lib/windows-terminal');
 
 const { cmdLine } = require('../lib/winshell');
+const { writeJsonAtomic, readJsonSafe, backupCorrupt } = require('../lib/atomic');
 const { readText, writeText } = require('../lib/textfile');
 const { isWSL } = require('../lib/wsl');
 const { copyText } = require('../lib/clipboard');
@@ -50,8 +51,14 @@ const WIN = process.platform === 'win32';
 // Preferencias propias: proyectos fijados/ocultos, ancho del panel, ratón.
 const CFG_FILE = process.env.HOPDECK_CONFIG || provider.configFile;
 const CFG = { pinned: [], hidden: [], archived: [], sidebar: 0, mouse: true, notify: true, last: null };
-const saveCfg = () => { try { fs.writeFileSync(CFG_FILE, JSON.stringify(CFG, null, 2), { mode: 0o600 }); } catch { /* solo lectura */ } };
-try { Object.assign(CFG, JSON.parse(fs.readFileSync(CFG_FILE, 'utf8'))); } catch { /* primera vez */ }
+function loadCfg(file, defaults) {
+  let backedUp = false;
+  const { value, status } = readJsonSafe(file, (raw) => { try { backupCorrupt(file, raw); backedUp = true; } catch { /* solo lectura */ } });
+  if (status === 'ok') Object.assign(defaults, value);
+  return status !== 'corrupt' || backedUp;
+}
+const canSaveCfg = loadCfg(CFG_FILE, CFG);
+const saveCfg = () => { if (canSaveCfg) try { writeJsonAtomic(CFG_FILE, CFG, { space: 2 }); } catch { /* solo lectura */ } };
 
 // ───────────────────────── i18n ─────────────────────────
 
@@ -883,9 +890,9 @@ function onKeyTree(raw) {
     case 'i': case 'f7':
       if (e && e.t === 's') {
         if (EMBED) return openGallery(e.p.name, e.s);
-        imagesOf(e.s).then((imgs) => { // con tmux no hay panel propio: se abren en el visor del sistema
+        imagesOf(e.s).then(async (imgs) => { // con tmux no hay panel propio: se abren en el visor del sistema
           if (!imgs.length) return flash(T.noImages);
-          openExternal(exportImages(imgs).dir); flash(T.imgFolder);
+          flash(await openerMessage(openExternal, exportImages(imgs).dir, T.imgFolder, T.imgOpenFailed));
         });
       } else if (EMBED) return openGalleryShown();
       break;
@@ -918,9 +925,8 @@ function idle() {
     rows.forEach(([st, t], i) => { out += `\x1b[${top + art.length + gap + i};${Math.max(1, Math.floor((c - strW(t.replace('\u0001', ''))) / 2) + 1)}H${st}${paintMark(t)}${R}`; });
     process.stdout.write(out);
   };
+  watchShutdown(); idleCursor = true;
   draw(); process.stdout.on('resize', draw);
-  const bye = () => { process.stdout.write('\x1b[?25h'); process.exit(0); };
-  process.on('SIGTERM', bye); process.on('SIGHUP', bye);
   setInterval(() => { /* mantiene vivo el panel */ }, 1 << 30);
 }
 
@@ -1197,14 +1203,24 @@ async function imagesOf(x) {
 }
 
 /** Abre un archivo o carpeta con el programa por defecto del sistema. */
-function openExternal(target, { platform = process.platform, env = process.env, spawn = cp.spawn } = {}) {
-  if (env.HOPDECK_OPEN_LOG) { try { fs.appendFileSync(env.HOPDECK_OPEN_LOG, target + '\n'); } catch { /* */ } return; } // pruebas: no se abre ningún visor
-  const quiet = (cmd, args) => { try { const c = spawn(cmd, args, { stdio: 'ignore', detached: true, windowsHide: true, shell: false }); c.on('error', () => {}); c.unref(); } catch { /* */ } };
-  if (platform === 'win32') quiet('explorer.exe', [target]);
-  else if (platform === 'darwin') quiet('open', [target]);
-  else if (isWSL({ platform, env })) { try { quiet('explorer.exe', [cp.execFileSync('wslpath', ['-w', target], { encoding: 'utf8' }).trim()]); } catch { quiet('xdg-open', [target]); } }
-  else quiet('xdg-open', [target]);
+function openExternal(target, { platform = process.platform, env = process.env, spawn = cp.spawn, onError } = {}) {
+  if (env.HOPDECK_OPEN_LOG) {
+    try { fs.appendFileSync(env.HOPDECK_OPEN_LOG, target + '\n'); return Promise.resolve(true); } catch { return Promise.resolve(false); }
+  }
+  const open = (command, file) => spawnOpener(command, file, { spawn, onError });
+  if (platform === 'win32') return open('explorer.exe', target);
+  if (platform === 'darwin') return open('open', target);
+  if (isWSL({ platform, env })) {
+    try { return open('explorer.exe', cp.execFileSync('wslpath', ['-w', target], { encoding: 'utf8' }).trim()); } catch { /* */ }
+  }
+  return open('xdg-open', target);
 }
+async function openerMessage(open, target, success, failed) {
+  let missing = false;
+  const ok = await open(target, { onError: (error, command) => { missing = process.platform === 'linux' && command === 'xdg-open' && error.code === 'ENOENT'; } });
+  return ok ? success : failed(missing);
+}
+function openerNote(t) { E.note = { t, until: Date.now() + 2500 }; scheduleRender(); }
 
 /**
  * Extensión de una imagen según sus primeros bytes (no según el "media_type" del historial, que no es de fiar:
@@ -1375,12 +1391,10 @@ function codexMarkerOffset(term, y, n) {
  */
 async function openMarkerImage(sh, n, y) {
   const img = await imageForMarker(sh, n, y);
-  const note = (t) => { E.note = { t, until: Date.now() + 2500 }; scheduleRender(); };
-  if (!img) return note(T.hoverMiss(n));
+  if (!img) return openerNote(T.hoverMiss(n));
   const { files } = exportImages([img]);
-  if (!files[0]) return note(T.imgNoPrev); // no es una imagen reconocible: no se abre
-  openExternal(files[0]);
-  note(T.imgOpened(n));
+  if (!files[0]) return openerNote(T.imgNoPrev); // no es una imagen reconocible: no se abre
+  openerNote(await openerMessage(openExternal, files[0], T.imgOpened(n), T.imgOpenFailed));
 }
 
 function hoverChat(sh, x, y) {
@@ -1439,7 +1453,7 @@ function galleryKey(raw) {
   else if (k === 'right' || k === 'l' || k === 'n') g.i = Math.min(Math.max(0, n - 1), g.i + 1);
   else if (k === 'home') g.i = 0;
   else if (k === 'end') g.i = Math.max(0, n - 1);
-  else if (k === 'o' && n) { cleanExports(); const { files } = exportImages(g.images); if (files[g.i]) { openExternal(files[g.i]); E.note = { t: T.imgFolder, until: Date.now() + 2500 }; } else E.note = { t: T.imgNoPrev, until: Date.now() + 2500 }; }
+  else if (k === 'o' && n) { cleanExports(); const { files } = exportImages(g.images); if (files[g.i]) openerMessage(openExternal, files[g.i], T.imgFolder, T.imgOpenFailed).then(openerNote); else E.note = { t: T.imgNoPrev, until: Date.now() + 2500 }; }
   render();
 }
 
@@ -1831,7 +1845,7 @@ function onMouse(b, x, y, type) {
       if (sh && sh.ready) {
         const row = sl.a.y - sh.term.buffer.active.viewportY, hit = imageMarkerAt(sh.term, row, sl.a.x);
         if (hit) openMarkerImage(sh, hit.n, row);
-        else { const url = urlAt(sh.term, row, sl.a.x); if (url && openUrl(url)) E.note = { t: T.linkOpened, until: Date.now() + 2500 }; }
+        else { const url = urlAt(sh.term, row, sl.a.x); if (url) openerMessage(openUrl, url, T.linkOpened, T.linkFailed).then(openerNote); }
       }
       return render();
     }
@@ -1976,7 +1990,13 @@ function killTree(...pids) {
 function embedKillAll() {
   // quit() puede salir antes de que node-pty termine de enumerar los procesos de ConPTY.
   if (WIN) killTree(...[...E.sessions.values()].map((sess) => sess.p.pid));
-  for (const sess of E.sessions.values()) { try { sess.p.kill(); } catch { /* */ } }
+  for (const { p } of E.sessions.values()) {
+    if (!WIN && Number.isInteger(p.pid) && p.pid > 0) {
+      // node-pty's kill() signals only the session leader on POSIX.
+      try { process.kill(-p.pid, 'SIGHUP'); continue; } catch { /* sin grupo */ }
+    }
+    try { p.kill(); } catch { /* */ }
+  }
 }
 
 // Redibujado diferencial: solo se reescriben las filas que cambiaron desde el último cuadro.
@@ -2005,26 +2025,57 @@ function render() {
 }
 
 // ───────────────────────── terminal ─────────────────────────
-let active = false, hubInput;
+let active = false, idleCursor = false, hubInput;
+const terminalReset = '\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?25h\x1b[?1049l' + R;
+function safely(fn) { try { fn(); } catch { /* */ } }
+// sync: al salir por una señal o un fallo se escribe directamente al descriptor (el proceso termina enseguida);
+// en leave() se usa el stream para no adelantarse a un cuadro aún en cola (en Windows el TTY puede ser asíncrono).
+function restoreTerminal(sync = false) {
+  const reset = active ? terminalReset : idleCursor ? '\x1b[?25h' : '';
+  active = idleCursor = false;
+  safely(() => hubInput?.reset());
+  if (reset) safely(() => (sync ? fs.writeSync(process.stdout.fd, reset) : process.stdout.write(reset)));
+  if (process.stdin.isRaw) safely(() => process.stdin.setRawMode(false));
+  safely(() => process.stdin.pause());
+}
 function enter() {
   if (active) return; active = true; invalidate();
   profile.first('enter');
-  process.stdout.write('\x1b[?1049h\x1b[?25l\x1b[2J' + ((EMBED || SIDEBAR) && E.mouse ? mouseModes(true) : '') + (EMBED && process.env.HOPDECK_SIXEL !== '0' ? '\x1b[c\x1b[16t' : '')); // consulta: ¿admite imágenes (Sixel)? ¿qué tamaño tiene una celda?
+  process.stdout.write('\x1b[?1049h\x1b[?25l\x1b[2J' + ((EMBED || SIDEBAR) && E.mouse ? mouseModes(true) : '') + (EMBED && process.env.HOPDECK_SIXEL !== '0' ? '\x1b[c\x1b[16t' : '') + (SIDEBAR ? '\x1b[?1004h' : '')); // consulta: ¿admite imágenes (Sixel)? ¿qué tamaño tiene una celda?
   process.stdin.setRawMode(true); process.stdin.resume();
 }
-function leave() {
-  if (!active) return; active = false; hubInput?.reset();
-  process.stdout.write(((EMBED || SIDEBAR) ? mouseModes(false) : '') + '\x1b[?25h\x1b[?1049l' + R);
-  try { process.stdin.setRawMode(false); } catch { /* */ }
-  process.stdin.pause();
+function leave() { if (active) restoreTerminal(); }
+function createShutdown({ restore, cleanup, report, exit }) {
+  let started = false;
+  return (code = 0, ...crash) => {
+    if (started) return;
+    started = true;
+    safely(restore);
+    for (const step of cleanup) safely(step);
+    if (crash.length) safely(() => report(crash[0]));
+    safely(() => exit(code));
+  };
 }
-function quit(code = 0) {
-  codexHistory.close();
-  cleanExports();
-  if (EMBED || SIDEBAR) rememberState();
-  if (EMBED) embedKillAll();
-  if (SIDEBAR) { try { tmux('kill-session', '-t', '=' + sessionName()); } catch { /* ya cerrado */ } }
-  leave(); process.exit(code);
+let shuttingDown = false;
+const quit = createShutdown({
+  restore: () => { shuttingDown = true; restoreTerminal(true); },
+  cleanup: [
+    cleanExports,
+    () => { if (EMBED || SIDEBAR) rememberState(); },
+    () => { if (EMBED) embedKillAll(); },
+    () => codexHistory.close(),
+  ],
+  report: (error) => fs.writeSync(process.stderr.fd, String(error?.stack || error) + '\n'),
+  exit: (code) => {
+    if (SIDEBAR) safely(() => tmux('kill-session', '-t', '=' + sessionName()));
+    process.exit(code);
+  },
+});
+function watchShutdown() {
+  process.on('SIGTERM', () => quit(143));
+  process.on('SIGHUP', () => quit(129));
+  process.on('uncaughtException', (error) => quit(1, error));
+  process.on('unhandledRejection', (error) => quit(1, error));
 }
 
 function load(keepKey) {
@@ -2219,6 +2270,7 @@ function dispatchInput(tokens) {
 async function run() {
   if (!process.stdin.isTTY || !process.stdout.isTTY) { printList(); return; }
   if (!SIDEBAR && process.env.HOPDECK_INSIDE) { console.log(T.inside); return; }
+  watchShutdown();
   if (!SIDEBAR) {
     if (process.env.HOPDECK_WELCOME_DONE) { CFG.welcomeSeen = true; saveCfg(); }
     await showWelcome({ config: CFG, save: saveCfg, lang: LANG,
@@ -2255,8 +2307,6 @@ async function run() {
     if (inputReady) dispatchInput(tokens);
     else if (EMBED) for (const token of tokens) consumeTermReply(token);
   });
-  process.on('exit', () => { if (active) { try { process.stdout.write('\x1b[?1000l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[?1049l'); } catch { /* */ } } });
-  process.on('SIGTERM', () => quit(0));
   enter();
   splash(0, 0);
   const tick = setInterval(() => { frameN++; splash(prog[0], prog[1]); }, 90);
@@ -2266,7 +2316,7 @@ async function run() {
   if (SIDEBAR || EMBED) {
     S.open = S.projects[0] && S.projects[0].key;
     restoreState();
-    if (SIDEBAR) { process.stdout.write('\x1b[?1004h'); setInterval(refreshLive, 2000); }
+    if (SIDEBAR) setInterval(refreshLive, 2000);
   }
   process.stdout.on('resize', EMBED ? embedResize : () => { invalidate(); render(); });
   if (EMBED) setInterval(pollChats, 400);
@@ -2384,13 +2434,18 @@ for (const kind of Object.keys(SNIP)) {
   SNIP[kind] = `${MARK_A}\n${claude}\n${codex}\n${MARK_B}\n`;
 }
 
-function stripBlock(txt) {
-  const a = txt.indexOf(MARK_A), b = txt.indexOf(MARK_B, a + MARK_A.length);
-  if (a < 0 || b < 0) return txt;
-  const start = txt.slice(0, a);
-  const addedEol = /^ added newline\r?\n/.test(txt.slice(a + MARK_A.length));
-  const end = txt.slice(b + MARK_B.length).replace(/^\r?\n/, '');
-  return (addedEol ? start.replace(/\r?\n$/, '') : start) + end;
+function stripBlock(txt, onUnclosed) {
+  let from = 0, out = '';
+  for (let a = txt.indexOf(MARK_A); a >= 0; a = txt.indexOf(MARK_A, from)) {
+    const body = a + MARK_A.length, b = txt.indexOf(MARK_B, body), next = txt.indexOf(MARK_A, body);
+    if (b < 0 || (next >= 0 && next < b)) { onUnclosed?.(); return txt; }
+    const start = txt.slice(from, a);
+    out += /^ added newline\r?\n/.test(txt.slice(body)) ? start.replace(/\r?\n$/, '') : start;
+    from = b + MARK_B.length;
+    if (txt.startsWith('\r\n', from)) from += 2;
+    else if (txt[from] === '\n') from++;
+  }
+  return out + txt.slice(from);
 }
 
 function targets({ platform = process.platform, env = process.env, home: h = os.homedir(), exists = fs.existsSync } = {}) {
@@ -2444,7 +2499,8 @@ function install(remove, list = targets(), quiet = false) {
       }
       const before = meta.text;
       if (remove && !before.includes(MARK_A)) continue;
-      let out = stripBlock(before);
+      let unclosed = false, out = stripBlock(before, () => { unclosed = true; });
+      if (unclosed) { log(`${C.warn}✗ ${T.shortcutUnclosed(t.file)}${R}`); continue; }
       if (!remove) {
         // Registra solo el salto añadido para poder quitarlo sin tocar los saltos del perfil.
         const addEol = out && !out.endsWith('\n');
@@ -2660,19 +2716,19 @@ function main() {
     else console.log(frame(c, r).join('\n'));
   } else {
     extraArgs.push(...[cmd, ...rest].filter((a) => a && a !== '--sidebar'));
-    run().catch((e) => { codexHistory.close(); try { leave(); } catch { /* */ } console.error(e.message); process.exit(1); });
+    run().catch((e) => quit(1, e));
   }
 }
 
 if (require.main === module) {
   if (profile.enabled) profile.start(() => ({ IMG: IMG.size, PREV: PREV.size, GITC: GITC.size, BRANCH: BRANCH.size, STATS: STATS.size }));
-  process.on('exit', () => codexHistory.close());
-  try { main(); } catch (err) { console.error(err.message); process.exitCode = 1; }
+  process.on('exit', () => { if (!shuttingDown) { if (active || idleCursor || process.stdin.isRaw) restoreTerminal(true); safely(() => codexHistory.close()); } });
+  try { main(); } catch (err) { if (idleCursor) quit(1, err); else { console.error(err.message); process.exitCode = 1; } }
 }
 else {
   // al hacer require() (pruebas automáticas) no se ejecuta nada: solo se exponen las piezas puras
   module.exports = {
-    cw, strW, fit, clean, hl, gitRows, gitInfo, toggleGit, imageExt, exportImages, safeId, findClaude, install, backupProfile, ago, tidy, fuzzy, wrapText, parseKeys, KEYMAP, isType, T, S, CFG, E,
+    cw, strW, fit, clean, hl, gitRows, gitInfo, toggleGit, imageExt, exportImages, safeId, findClaude, install, backupProfile, loadCfg, createShutdown, ago, tidy, fuzzy, wrapText, parseKeys, KEYMAP, isType, T, S, CFG, E,
     readSession, buildProject, scan, scanAsync, finishScan, sortProjects, projectDirs,
     view, flatList, stripBlock, targets, offerShortcut, uninstallAll, commandName, suggestCommand, parseTermReplies, sixelOn, SNIP, MARK_A, MARK_B, toggleProject, cacheLoad, selNorm,
     decodePNG, decodeImage, scaleBox, fitSize, halfBlocks, collectImages, extractImages,

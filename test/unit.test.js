@@ -775,9 +775,9 @@ test('URL clicks: wide characters, wrapped URLs, punctuation and allowed protoco
   assert.equal(webUrl('file:///tmp/example'), null);
   assert.equal(webUrl('https://example.com/\ncommand'), null);
   assert.equal(webUrl('https://'), null);
-  const calls = [], spawn = (...args) => { calls.push(args); return { on() {}, unref() {} }; };
+  const calls = [], spawn = (...args) => { calls.push(args); return openerChild('spawn'); };
   for (const [platform, env, command, release] of [['win32', {}, 'explorer.exe'], ['darwin', {}, 'open'], ['linux', {}, 'xdg-open'], ['linux', { WSL_DISTRO_NAME: 'test' }, 'explorer.exe'], ['linux', {}, 'explorer.exe', '6.6-microsoft']]) {
-    assert.equal(openUrl(url, { platform, env, spawn, readFile: () => release || '6.6-generic' }), true);
+    assert.equal(await openUrl(url, { platform, env, spawn, readFile: () => release || '6.6-generic' }), true);
     const [actual, args, options] = calls.at(-1);
     assert.equal(actual, command); assert.deepEqual(args, [url]); assert.equal(options.shell, false);
   }
@@ -1272,10 +1272,10 @@ test('Windows drive checks start together and ignore a response after its timeou
   assert.deepEqual(found, ['C:\\']);
 });
 
-test('Opening an exported Windows file passes shell metacharacters directly to Explorer', () => {
+test('Opening an exported Windows file passes shell metacharacters directly to Explorer', async () => {
   const target = String.raw`C:\Users\R&D\Temp\100% ^ caret\image.png`, calls = [];
-  const spawn = (...args) => { calls.push(args); return { on() {}, unref() {} }; };
-  hd.openExternal(target, { platform: 'win32', env: {}, spawn });
+  const spawn = (...args) => { calls.push(args); return openerChild('spawn'); };
+  assert.equal(await hd.openExternal(target, { platform: 'win32', env: {}, spawn }), true);
   assert.deepEqual(calls, [['explorer.exe', [target], { stdio: 'ignore', detached: true, windowsHide: true, shell: false }]]);
 });
 
@@ -1414,4 +1414,115 @@ test('clipboard: pbcopy receives UTF-8 locale and reports a failed command', asy
   assert.deepEqual(calls, [['pbcopy', [], { stdio: ['pipe', 'ignore', 'ignore'], env: { LC_ALL: '', LC_CTYPE: 'UTF-8' } }]]);
   assert.deepEqual(writes, ['é漢🙂']);
   assert.equal(result, 'failed');
+});
+
+function openerChild(event, error) {
+  const { EventEmitter } = require('node:events');
+  const child = new EventEmitter();
+  child.unref = () => {};
+  queueMicrotask(() => child.emit(event, error));
+  return child;
+}
+
+test('openers report asynchronous ENOENT and identify the missing Linux opener', async () => {
+  const { openUrl } = require('../lib/links');
+  const failure = Object.assign(new Error('missing opener'), { code: 'ENOENT' }), errors = [];
+  const options = { platform: 'linux', env: {}, readFile: () => 'generic',
+    spawn: () => openerChild('error', failure), onError: (...args) => errors.push(args) };
+  assert.equal(await openUrl('https://example.com', options), false);
+  assert.equal(await hd.openExternal('image.png', { ...options, platform: 'win32' }), false);
+  assert.deepEqual(errors, [[failure, 'xdg-open'], [failure, 'explorer.exe']]);
+});
+
+test('shortPath abbreviates only the home path and its descendants', () => {
+  const { shortPath } = require('../lib/text');
+  const posix = { home: '/Users/bob', platform: 'darwin' };
+  assert.equal(shortPath('/Users/bob2/x', posix), '/Users/bob2/x');
+  assert.equal(shortPath('/Users/bob', posix), '~');
+  assert.equal(shortPath('/Users/bob/x', posix), '~/x');
+  assert.equal(shortPath('/Users/bob\\x', posix), '/Users/bob\\x');
+  const win = { home: String.raw`C:\Users\Bob`, platform: 'win32' };
+  assert.equal(shortPath(String.raw`c:\users\bob\x`, win), '~\\x');
+  assert.equal(shortPath(String.raw`c:\users\bob`, win), '~');
+  assert.equal(shortPath(String.raw`c:\users\bob2\x`, win), String.raw`c:\users\bob2\x`);
+});
+
+test('stripBlock handles stray markers, repeated blocks, and CRLF', () => {
+  const { MARK_A: a, MARK_B: b, stripBlock } = hd;
+  const block = `${a}\r\nmanaged\r\n${b}\r\n`;
+  assert.equal(stripBlock(`${b}\r\nfirst\r\n${block}middle\r\n${block}end`), `${b}\r\nfirst\r\nmiddle\r\nend`);
+  assert.equal(stripBlock(`first\r\n${a} added newline\r\nmanaged\r\n${b}\r\nlast`), 'firstlast');
+  for (const text of [`${b}\n${a}\nkeep`, `${block}${a}\nkeep`, `${a}\nkeep\n${block}`]) assert.equal(stripBlock(text), text);
+});
+
+test('install warns and preserves the exact bytes of a profile with an unclosed block', (t) => {
+  const file = path.join(tmp('hopdeck-unclosed-'), 'profile.ps1');
+  const original = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`keep\r\n${hd.MARK_A}\r\nstill here`, 'utf16le')]);
+  fs.writeFileSync(file, original);
+  const logs = t.mock.method(console, 'log', () => {});
+  const result = hd.install(false, [{ file, kind: 'pwsh' }]);
+  assert.deepEqual(fs.readFileSync(file), original);
+  assert.deepEqual(result, { done: [], baks: [] });
+  assert.ok(logs.mock.calls.some(({ arguments: [line] }) => line.includes(hd.T.shortcutUnclosed(file))));
+});
+
+test('atomic JSON writes preserve the target on rename failure and isolate overlapping writers', () => {
+  const { writeJsonAtomic, readJsonSafe } = require('../lib/atomic');
+  const dir = tmp('hopdeck-atomic-'), file = path.join(dir, 'cache.json');
+  writeJsonAtomic(file, { writer: 0 });
+  assert.throws(() => writeJsonAtomic(file, { writer: 1 }, { rename() { throw new Error('rename failed'); } }), /rename failed/);
+  assert.deepEqual(readJsonSafe(file), { status: 'ok', value: { writer: 0 } });
+  assert.deepEqual(fs.readdirSync(dir), ['cache.json']);
+  writeJsonAtomic(file, { writer: 1 }, { rename(outer, target) {
+    writeJsonAtomic(file, { writer: 2 }, { rename(inner, dest) {
+      assert.notEqual(inner, outer);
+      assert.deepEqual(JSON.parse(fs.readFileSync(outer, 'utf8')), { writer: 1 });
+      fs.renameSync(inner, dest);
+    } });
+    assert.deepEqual(readJsonSafe(target).value, { writer: 2 });
+    fs.renameSync(outer, target);
+  } });
+  assert.deepEqual(readJsonSafe(file).value, { writer: 1 });
+  assert.deepEqual(fs.readdirSync(dir), ['cache.json']);
+  let attempts = 0;
+  writeJsonAtomic(file, { writer: 3 }, { platform: 'win32', rename(temp, dest) {
+    if (++attempts === 1) throw Object.assign(new Error('busy'), { code: 'EPERM' });
+    fs.renameSync(temp, dest);
+  } });
+  assert.equal(attempts, 2);
+  assert.deepEqual(fs.readdirSync(dir), ['cache.json']);
+});
+
+test('config loader backs up corrupt bytes once and keeps the latest three backups', () => {
+  const { readJsonSafe, writeJsonAtomic } = require('../lib/atomic');
+  const dir = tmp('hopdeck-corrupt-'), file = path.join(dir, 'cfg.json');
+  assert.equal(readJsonSafe(file).status, 'missing');
+  const backups = () => fs.readdirSync(dir).filter((name) => name.startsWith('cfg.json.corrupt-')).sort();
+  for (let i = 0; i < 4; i++) {
+    fs.writeFileSync(file, '{broken ' + i);
+    assert.equal(readJsonSafe(file).status, 'corrupt');
+    const defaults = { pinned: [] };
+    assert.equal(hd.loadCfg(file, defaults), true);
+    assert.deepEqual(defaults, { pinned: [] });
+    const first = backups();
+    assert.equal(hd.loadCfg(file, defaults), true);
+    assert.deepEqual(backups(), first);
+    writeJsonAtomic(file, { pinned: ['saved'] });
+    assert.equal(hd.loadCfg(file, defaults), true);
+    assert.deepEqual(defaults, { pinned: ['saved'] });
+  }
+  assert.deepEqual(backups().map((name) => fs.readFileSync(path.join(dir, name), 'utf8')), ['{broken 1', '{broken 2', '{broken 3']);
+});
+
+test('crash shutdown restores first, tolerates failures, and runs once', () => {
+  const steps = [], crash = new Error('crash');
+  const shutdown = hd.createShutdown({
+    restore() { steps.push('restore'); shutdown(129); throw new Error('closed tty'); },
+    cleanup: [() => { steps.push('clean'); throw new Error('cleanup failed'); }, () => steps.push('close')],
+    report(error) { steps.push(error.stack); },
+    exit(code) { steps.push(code); },
+  });
+  shutdown(1, crash);
+  shutdown(0);
+  assert.deepEqual(steps, ['restore', 'clean', 'close', crash.stack, 1]);
 });
