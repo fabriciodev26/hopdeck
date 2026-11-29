@@ -19,25 +19,27 @@ const rubric = {
   h: ['4K decode (slower format)', 'ms', 50, 250, 1000, 10],
 };
 
-const USAGE = 'Usage: node scripts/bench.js [--quick] [--sessions N] [--only a,b,...] [--out file.json]';
+const USAGE = 'Usage: node scripts/bench.js [--quick] [--sessions N] [--only a,b,...] [--cols N] [--rows N] [--out file.json]';
 
 function options(args) {
-  const opt = { quick: false, only: Object.keys(rubric), out: 'bench-results.json' };
+  const opt = { quick: false, only: [...Object.keys(rubric), 'i'], cols: 140, rows: 26, out: 'bench-results.json' };
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
     if (flag === '--help' || flag === '-h') { console.log(USAGE); process.exit(0); }
     if (flag === '--quick') { opt.quick = true; continue; }
-    if (!['--sessions', '--only', '--out'].includes(flag) || !args[i + 1] || args[i + 1].startsWith('--')) {
+    if (!['--sessions', '--only', '--out', '--cols', '--rows'].includes(flag) || !args[i + 1] || args[i + 1].startsWith('--')) {
       console.error(USAGE); process.exit(2);
     }
     const value = args[++i];
     if (flag === '--sessions') opt.sessions = Number(value);
+    if (flag === '--cols' || flag === '--rows') opt[flag.slice(2)] = Number(value);
     if (flag === '--only') opt.only = [...new Set(value.split(','))];
     if (flag === '--out') opt.out = value;
   }
   opt.sessions ??= opt.quick ? 1000 : 5000;
   assert(Number.isSafeInteger(opt.sessions) && opt.sessions > 0, '--sessions must be a positive integer');
-  assert(opt.only.every((key) => Object.hasOwn(rubric, key)), '--only takes scenario letters a through h');
+  for (const key of ['cols', 'rows']) assert(Number.isSafeInteger(opt[key]) && opt[key] > 0, `--${key} must be a positive integer`);
+  assert(opt.only.every((key) => key === 'i' || Object.hasOwn(rubric, key)), '--only takes scenario letters a through i');
   return opt;
 }
 
@@ -85,16 +87,17 @@ async function backToList(h) {
   }
 }
 
-async function hub(root, name, fixture, task, { stream = false, reload, cache, empty = false } = {}) {
+async function hub(opt, root, name, fixture, task, { stream = false, reload, cache, empty = false, archived } = {}) {
   const dir = path.join(root, name);
   fs.mkdirSync(dir);
   const file = path.join(dir, 'profile.jsonl');
+  if (archived) fs.writeFileSync(path.join(dir, 'cfg.json'), JSON.stringify({ archived }));
   const env = { HOPDECK_PROVIDER: 'claude', HOPDECK_PROFILE: file, HOPDECK_RELOAD_MS: reload,
     HOPDECK_CACHE: cache || path.join(dir, 'cache.json'), HOPDECK_SIXEL: '0',
     FAKE_STREAM: stream ? '1' : '', FAKE_MODE: '', FAKE_BANNER: '', FAKE_PRINT: '', FAKE_NOISE: '', FAKE_BUSY: '' };
   if (!reload) delete env.HOPDECK_RELOAD_MS;
   const started = performance.now();
-  const h = launchHub({ root: dir, fx: fixture, home: dir, cwd: empty ? dir : Object.values(fixture.cwds)[0], env, cols: 140 });
+  const h = launchHub({ root: dir, fx: fixture, home: dir, cwd: empty ? dir : Object.values(fixture.cwds)[0], env, cols: opt.cols, rows: opt.rows });
   assert(h, 'The PTY and xterm dependencies are required');
   const read = () => readProfile(file);
   try {
@@ -135,7 +138,7 @@ async function run(opt, root) {
     for (let i = 0; i < opt.sessions; i++) projects[i % projects.length].sessions.push(fixtureSession(i));
     const fx = makeFixture(path.join(root, 'history'), projects), cache = path.join(root, 'shared-cache.json');
     const start = async (id, name) => {
-      const { result: wallMs, log } = await hub(root, name, fx, (_h, _read, wall) => wall, { cache });
+      const { result: wallMs, log } = await hub(opt, root, name, fx, (_h, _read, wall) => wall, { cache });
       const { t: firstListMs } = log.find((row) => row.ev === 'firstListRender');
       const scan = log.find((row) => row.ev === 'scanEnd');
       assert.equal(scan.sessions, opt.sessions);
@@ -144,7 +147,7 @@ async function run(opt, root) {
     if (selected('a') || selected('b')) await start('a', 'cold');
     if (selected('b')) await start('b', 'warm');
     if (selected('c')) {
-      const { result: window, log } = await hub(root, 'reload', fx, (_h, read) => sampleAt(read, 1), { cache, reload: 2000 });
+      const { result: window, log } = await hub(opt, root, 'reload', fx, (_h, read) => sampleAt(read, 1), { cache, reload: 2000 });
       const startTime = log.find((row) => row.ev === 'sample' && row.reason === 'baseline').t;
       const durations = log.filter((row) => row.ev === 'reload' && row.t >= startTime && row.t <= window.t).map((row) => row.ms);
       assert(durations.length > 0, 'No reload completed in the measurement window');
@@ -159,7 +162,7 @@ async function run(opt, root) {
   if (selected('d')) {
     const measure = async (chat) => {
       const count = opt.quick ? 1 : 2;
-      const { log } = await hub(root, chat ? 'idle-chat' : 'idle-list', emptyFx, async (h, read) => {
+      const { log } = await hub(opt, root, chat ? 'idle-chat' : 'idle-list', emptyFx, async (h, read) => {
         if (chat) await openChat(h);
         await sampleAt(read, count + 1);
       }, { empty: true });
@@ -169,7 +172,7 @@ async function run(opt, root) {
     add('d', Math.max(noChat, oneChat), `List ${fmt(noChat)}%, chat ${fmt(oneChat)}%`, { noChat, oneChat, windowSeconds: opt.quick ? 10 : 20 });
   }
   if (selected('e')) {
-    const { log } = await hub(root, 'stream', emptyFx, async (h, read) => {
+    const { log } = await hub(opt, root, 'stream', emptyFx, async (h, read) => {
       await openChat(h, true);
       await sampleAt(read, 1);
       h.write('HOPDECK_TEST_STOP_STREAM\r');
@@ -178,7 +181,7 @@ async function run(opt, root) {
     add('e', render.p95, `p50/max ${fmt(render.p50)}/${fmt(render.max)} ms, ${render.count} frames, CPU ${fmt(cpu)}%`, { render, cpu });
   }
   if (selected('f')) {
-    const { result: samples } = await hub(root, 'keys', emptyFx, async (h) => {
+    const { result: samples } = await hub(opt, root, 'keys', emptyFx, async (h) => {
       await openChat(h, true);
       const samples = [];
       for (let i = 0; i < 20; i++) {
@@ -191,6 +194,50 @@ async function run(opt, root) {
     const p50 = pct(samples, 0.5);
     add('f', pct(samples, 0.95), `p50 ${fmt(p50)} ms, ${samples.length} samples`, { samples, p50 });
   }
+  if (selected('i')) {
+    const fx = makeFixture(path.join(root, 'list-history'), [{ name: 'list-project',
+      sessions: Array.from({ length: opt.sessions }, (_, i) => fixtureSession(i, undefined, true)) }]);
+    const visible = opt.sessions >= 60 ? Math.ceil(opt.sessions / 2) : opt.sessions;
+    const archived = Array.from({ length: opt.sessions - visible }, (_, i) => 'bench-' + String(visible + i).padStart(6, '0'));
+    const { result } = await hub(opt, root, 'list-keys', fx, async (h) => {
+      const time = async (pattern, input) => {
+        const t = performance.now();
+        return await screen(h, pattern, input) - t;
+      };
+      const type = async (query) => {
+        const samples = [];
+        let prefix = '';
+        for (const ch of query) {
+          prefix += ch;
+          samples.push(await time(new RegExp('^ ⌕ ' + prefix + '▏', 'm'), ch));
+        }
+        return samples;
+      };
+      if (opt.sessions > 8) {
+        await screen(h, /▌.*mostrar/i, 'G');
+        await screen(h, /▌.*Bench session 000008/, '\r');
+      }
+      const down = [];
+      for (let i = 0; i < 30; i++) {
+        if (i % visible === 0) {
+          if (!/▌.*list-project/.test(h.screen())) await screen(h, /▌.*list-project/, 'g');
+          await screen(h, /▌.*Nueva conversación/, '\x1b[B');
+        }
+        down.push(await time(new RegExp('▌.*Bench session ' + String(i % visible).padStart(6, '0')), '\x1b[B'));
+      }
+      await screen(h, /saltar a cualquier conversación/, '\x10');
+      const quickSwitch = await type('summar');
+      await screen(h, /^(?![\s\S]*summar▏)/, '\x1b');
+      await screen(h, /^ ⌕ ▏/m, '/');
+      const search = await type('bench session');
+      await screen(h, /^(?![\s\S]*bench session▏)/, '\x1b');
+      return { down, quickSwitch, search };
+    }, { archived });
+    const latencies = Object.fromEntries(Object.entries(result).map(([name, samples]) =>
+      [name, { p50: pct(samples, 0.5), p95: pct(samples, 0.95), samples }]));
+    results.i = { metric: 'List and quick-switch latency', unit: 'ms', archived: archived.length, latencies,
+      detail: 'p50/p95 ms — ' + Object.entries(latencies).map(([name, l]) => `${name} ${fmt(l.p50)}/${fmt(l.p95)}`).join(', ') };
+  }
   if (selected('g')) {
     const previews = 200, galleries = 20;
     const sessions = Array.from({ length: previews }, (_, i) => {
@@ -198,7 +245,7 @@ async function run(opt, root) {
       return fixtureSession(i, image, true);
     });
     const fx = makeFixture(path.join(root, 'memory-history'), [{ name: 'memory-project', sessions }]);
-    const { log } = await hub(root, 'memory', fx, async (h) => {
+    const { log } = await hub(opt, root, 'memory', fx, async (h) => {
       for (let i = 0; i < previews; i++) {
         const marker = new RegExp('Preview marker ' + String(i).padStart(6, '0'));
         await screen(h, marker, i === 0 ? 'jj' : i === 8 ? 'j\r' : 'j'); // amplía «mostrar más»
@@ -251,18 +298,20 @@ async function main() {
   const opt = options(process.argv.slice(2)), root = tmp('hopdeck-bench-');
   try {
     const results = await run(opt, root), rows = Object.values(results);
-    const totalWeight = rows.reduce((n, row) => n + row.weight, 0);
-    const totalScore = rows.reduce((n, row) => n + row.score * row.weight, 0) / totalWeight;
-    const report = { platform: process.platform, arch: process.arch, node: process.version, quick: opt.quick, sessions: opt.sessions,
+    const weighted = rows.filter((row) => row.weight);
+    const totalWeight = weighted.reduce((n, row) => n + row.weight, 0);
+    const totalScore = totalWeight ? weighted.reduce((n, row) => n + row.score * row.weight, 0) / totalWeight : null;
+    const report = { platform: process.platform, arch: process.arch, node: process.version, quick: opt.quick, sessions: opt.sessions, cols: opt.cols, rows: opt.rows,
       score: totalScore, totalWeight, results };
     fs.writeFileSync(opt.out, JSON.stringify(report, null, 2) + '\n');
     console.log('| Scenario | Metric | Result | Score / 10 | Details |\n| --- | --- | ---: | ---: | --- |');
-    for (const [id, row] of Object.entries(results)) console.log(`| ${id} | ${row.metric} | ${fmt(row.value)} ${row.unit} | ${fmt(row.score)} | ${row.detail} |`);
-    console.log(`| | **Weighted score** | | **${fmt(totalScore)}** | ${totalWeight} total weight |`);
+    for (const [id, row] of Object.entries(results)) console.log(`| ${id} | ${row.metric} | ${row.value === undefined ? "—" : fmt(row.value) + " " + row.unit} | ${row.score === undefined ? "—" : fmt(row.score)} | ${row.detail} |`);
+    if (totalWeight) console.log(`| | **Weighted score** | | **${fmt(totalScore)}** | ${totalWeight} total weight |`);
     console.log(`\nJSON written to ${opt.out}`);
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 
-main().catch((error) => { console.error(error); process.exitCode = 1; });
+// Salida explícita: en Windows los manejadores de ConPTY pueden mantener vivo el proceso al terminar.
+main().then(() => process.exit(process.exitCode ?? 0), (error) => { console.error(error); process.exit(1); });

@@ -32,6 +32,7 @@ process.env.HOPDECK_CONFIG = path.join(root, 'cfg.json');
 process.env.HOPDECK_CACHE = path.join(root, 'cache.json');
 process.env.HOPDECK_LANG = 'es';
 process.env.NO_COLOR = '1';
+fs.writeFileSync(process.env.HOPDECK_CONFIG, JSON.stringify({ archived: ['archived-on-disk'] }));
 const hd = require('../bin/hopdeck.js');
 const real = () => hd.scan().filter((p) => p.key !== '__cwd');
 
@@ -156,12 +157,16 @@ test('fijar / ocultar / archivar', () => {
   hd.S.showHidden = true;
   assert.ok(hd.view().some((v) => v.p.key === 'beta'));
   hd.toggleProject(beta, 'hidden');
-  hd.CFG.archived.push('g0');
+  assert.deepEqual([...hd.archived], hd.CFG.archived);
+  assert.ok(hd.archived.has('archived-on-disk'));
+  assert.equal(hd.toggleArchive('g0'), true);
+  assert.deepEqual([...hd.archived], hd.CFG.archived);
   hd.S.showHidden = false;
   assert.ok(!hd.view().find((v) => v.p.key === 'gamma').ss.some((s) => s.id === 'g0'));
   hd.S.showHidden = true;
   assert.ok(hd.view().find((v) => v.p.key === 'gamma').ss.some((s) => s.id === 'g0'));
-  hd.CFG.archived.length = 0; hd.S.showHidden = false;
+  assert.equal(hd.toggleArchive('g0'), false); hd.S.showHidden = false;
+  assert.deepEqual([...hd.archived], hd.CFG.archived);
 });
 
 test('búsqueda y lista plana (límite de 8 sesiones + "mostrar más")', () => {
@@ -181,6 +186,111 @@ test('búsqueda y lista plana (límite de 8 sesiones + "mostrar más")', () => {
   assert.equal(hd.flatList().filter((e) => e.t === 's' && e.p.key === 'gamma').length, 12);
   assert.ok(!hd.flatList().some((e) => e.t === 'm'));
   hd.S.more.clear();
+});
+
+test('las listas memorizadas siguen las mutaciones de la vista', () => {
+  const { S, E } = hd, prior = { ...S };
+  const project = { key: 'memo', name: 'Memo', cwd: root, sessions: Array.from({ length: 10 }, (_, n) =>
+    ({ id: 'memo' + n, mtime: n, title: 'entry ' + n, first: 'hello' })) };
+  const check = () => {
+    const fresh = hd.computeView();
+    assert.deepEqual(hd.view(), fresh);
+    assert.deepEqual(hd.flatList(true), hd.computeFlatList(fresh, true));
+    assert.strictEqual(hd.view(), hd.view());
+    assert.strictEqual(hd.flatList(true), hd.flatList(true));
+  };
+  try {
+    hd.replaceProjects([project]); S.more = new Set(); S.open = project.key; check();
+    S.more.add(project.key); check();
+    S.open = null; check(); S.open = project.key; check();
+    S.query = 'entry 1'; check();
+    S.query = 'elsewhere'; S.deepHits = new Set(); check();
+    S.deepHits.add('memo1'); hd.invalidateView(); check();
+    S.query = ''; S.deepHits = null; check();
+    hd.toggleArchive('memo1'); check();
+    S.showHidden = true; check(); S.showHidden = false; check();
+    hd.toggleArchive('memo1'); check();
+    hd.toggleProject(project, 'hidden'); check();
+    hd.toggleProject(project, 'hidden'); check();
+    hd.toggleProject(project, 'pinned'); check();
+    hd.toggleProject(project, 'pinned'); check();
+    const live = { cwd: root, sid: null };
+    E.sessions.set('memo-live', live); hd.embedLive(); check();
+    assert.ok(hd.flatList(true).some((row) => row.key === 'memo-live'));
+    live.sid = 'memo1'; hd.embedLive(); check();
+    assert.ok(!hd.flatList(true).some((row) => row.key === 'memo-live'));
+    E.sessions.delete('memo-live'); hd.embedLive(); check();
+    hd.replaceProjects([{ ...project, sessions: project.sessions.slice(2) }]); check();
+  } finally {
+    E.sessions.delete('memo-live');
+    Object.assign(S, prior); hd.invalidateView();
+  }
+});
+
+test('Ctrl+P conserva orden y límite, y reutiliza texto solo para sesiones sin cambios', () => {
+  const { S } = hd, prior = { ...S };
+  const project = { key: 'memo', name: 'Mémo', sessions: Array.from({ length: 210 }, (_, i) =>
+    ({ id: 'memo' + i, mtime: i, title: 'Entry ' + i, first: 'hello' })) };
+  const uncached = (q) => S.projects.flatMap((p) => p.sessions.filter((s) => !hd.CFG.archived.includes(s.id))
+    .map((s) => ({ p, s, sc: q ? hd.fuzzy(q, p.name + ' ' + s.title + ' ' + s.first) : 0 })))
+    .filter(({ sc }) => sc >= 0).sort((a, b) => b.sc - a.sc || b.s.mtime - a.s.mtime).slice(0, 200)
+    .map(({ p, s }) => ({ p, s }));
+  const check = (q) => { S.qs.q = q; assert.deepEqual(hd.qsItems(), uncached(q)); return hd.qsItems(); };
+  try {
+    hd.replaceProjects([project]); S.qs = { q: '' }; S.showHidden = false;
+    const first = check('');
+    for (const query of ['hello', 'memo ntr', '2 entry', 'absent']) check(query);
+    assert.strictEqual(check(''), first);
+    hd.toggleArchive('memo209');
+    assert.notStrictEqual(check(''), first);
+    assert.ok(!hd.qsItems().some(({ s }) => s.id === 'memo209'));
+    hd.toggleArchive('memo209');
+    const next = { ...project, sessions: project.sessions.map(({ _f, ...s }) => s) };
+    next.sessions[1].mtime++; next.sessions[1].title = 'New title';
+    next.sessions[2].title = 'Changed with the same mtime';
+    hd.replaceProjects([next]);
+    assert.equal(next.sessions[0]._f, project.sessions[0]._f);
+    assert.equal(next.sessions[1]._f, undefined);
+    assert.equal(next.sessions[2]._f, undefined);
+    S.query = 'new title'; assert.deepEqual(hd.view()[0].ss, [next.sessions[1]]);
+    assert.match(next.sessions[1]._f, /new title/);
+    check('changed'); assert.match(next.sessions[2]._f, /changed/);
+    assert.strictEqual(check('')[0].p, next);
+  } finally { Object.assign(S, prior); hd.invalidateView(); }
+});
+
+test('el spinner visible comparte la espera de dibujo de 16 ms', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prior = hd.S.loading;
+  try {
+    hd.S.loading = true;
+    hd.spinTick(true, false); assert.equal(hd.E.pend, null);
+    hd.spinTick(true, true);
+    const pending = hd.E.pend;
+    assert.ok(pending);
+    hd.scheduleRender(); hd.spinTick(true, true);
+    t.mock.timers.tick(15); assert.strictEqual(hd.E.pend, pending);
+    t.mock.timers.tick(1); assert.equal(hd.E.pend, null);
+    hd.spinTick(true, false); assert.equal(hd.E.pend, null);
+  } finally { hd.S.loading = prior; }
+});
+
+test('la caché de filas de terminal respeta estilos, combinantes, selección y scroll', async () => {
+  const { Terminal } = require('@xterm/headless');
+  const term = new Terminal({ cols: 16, rows: 4, allowProposedApi: true });
+  const write = (data) => new Promise((resolve) => term.write(data, resolve));
+  const check = () => {
+    for (let y = 0; y < term.rows; y++) assert.equal(hd.termRow(term, y, term.cols, null), hd.termRow(term, y, term.cols, [-2, -1]));
+  };
+  try {
+    await write('hello'); check(); check();
+    await write('\r\x1b[31mhello'); check();
+    assert.notEqual(hd.termRow(term, 0, 16, null), hd.termRow(term, 0, 16, [0, 3]));
+    await write('\r\x1b[0mé wide界'); check(); check();
+    await write('\r\n2\r\n3\r\n4\r\n5'); check();
+    term.scrollLines(-1); check();
+    term.resize(12, 5); check();
+  } finally { term.dispose(); }
 });
 
 test('teclado: parseKeys', () => {

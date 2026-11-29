@@ -22,7 +22,7 @@ const { showWelcome } = require('../lib/welcome');
 const { rgbTo256, TRUE, NOCOL, LIGHT, setTheme, isLight, fg, bg, R, C, cw, strW, fit, clean } = require('../lib/style');
 const mascot = require('../lib/mascot');
 const stats = require('../lib/stats');
-const { samePath, baseName, tidy, home, shortPath, fold, queryWords, matchWords, fuzzy, wrapText } = require('../lib/text');
+const { samePath, baseName, tidy, home, shortPath, fold, queryWords, matchWords, fuzzy, fuzzyWords, wrapText } = require('../lib/text');
 const hist = require('../lib/history');
 const { CONFIG_DIR, CACHE_FILE, textOf, isType, cacheLoad, cacheSave, readSession, decodeDir, projectDirs, buildProject, beginScan, endScan } = hist;
 const images = require('../lib/images');
@@ -58,6 +58,14 @@ function loadCfg(file, defaults) {
   return status !== 'corrupt' || backedUp;
 }
 const canSaveCfg = loadCfg(CFG_FILE, CFG);
+const archived = new Set(CFG.archived);
+function toggleArchive(id) {
+  const i = CFG.archived.indexOf(id);
+  if (i >= 0) CFG.archived.splice(i, 1); else CFG.archived.push(id);
+  archived.clear(); for (const sid of CFG.archived) archived.add(sid);
+  invalidateView();
+  return i < 0;
+}
 const saveCfg = () => { if (canSaveCfg) try { writeJsonAtomic(CFG_FILE, CFG, { space: 2 }); } catch { /* solo lectura */ } };
 
 // ───────────────────────── i18n ─────────────────────────
@@ -117,7 +125,7 @@ function toggleProject(p, field) {
   const i = list.indexOf(p.cwd);
   if (i >= 0) list.splice(i, 1); else list.push(p.cwd);
   p[field] = field === 'pinned' ? (i < 0 ? 1 : 0) : i < 0;
-  saveCfg(); sortProjects(S.projects);
+  saveCfg(); sortProjects(S.projects); invalidateView();
 }
 
 // Se llama en cada dibujo; en WSL leer un archivo de /mnt/c cuesta unos 4 ms, así que el resultado se guarda unos segundos.
@@ -167,19 +175,37 @@ function ago(ms) {
 
 // ───────────────────────── estado ─────────────────────────
 const S = { auto: false, qpos: 0, pc: 0, fb: null, confirmMk: null, confirmClose: null, more: new Set(), qs: null, promptKind: 'folder', renameTarget: null, deep: false, deepHits: null, showHidden: false, prompt: null, help: false, loading: false, projects: [], pi: 0, si: 0, focus: 0, query: '', searching: false, poff: 0, soff: 0, flash: '', c: 0, coff: 0, open: null, live: new Set(), liveKey: '' };
+let viewMemo, flatMemo, qsView;
+// Las referencias y los valores simples se comparan al leer; las mutaciones in situ se invalidan aquí.
+const qsMemo = new Map();
+function invalidateView() { viewMemo = flatMemo = qsView = null; qsMemo.clear(); }
+// Los dos buscadores usan el mismo texto normalizado.
+const searchText = (p, s) => s._f ?? (s._f = fold(p.name + ' ' + s.title + ' ' + s.first));
+function replaceProjects(projects) {
+  const prev = new Map();
+  for (const p of S.projects) for (const s of p.sessions) if (s._f !== undefined) prev.set(s.id, { p, s });
+  if (prev.size) for (const p of projects) for (const s of p.sessions) {
+    const old = prev.get(s.id);
+    if (old && old.s.mtime === s.mtime && old.p.name === p.name && old.s.title === s.title && old.s.first === s.first) s._f = old.s._f;
+  }
+  S.projects = projects; invalidateView();
+}
 const SIDEBAR = process.argv.includes('--sidebar');
 let EMBED = false; // vista dividida con terminal embebido (Windows / sin tmux)
 const E = { sessions: new Map(), shown: null, focus: 'left', pend: null, deps: null, mouse: CFG.mouse !== false, hideSide: false, git: !!CFG.git, note: null, sel: null, gallery: null, hover: null, sixelDetected: false, cell: { w: 10, h: 20 }, sixelKey: null, sixelAt: 0, sixelStale: false, sixelRetry: null };
 const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-let spinT = null, frameN = 0, reloading = false;
-const needsSpin = () => S.loading || (E.gallery && (E.gallery.loading || E.gallery.pending)) || (E.hover && E.hover.g.pending) || [...E.sessions.values()].some((x) => x.working || (!x.ready && x === E.sessions.get(E.shown)));
-function ensureSpin() {
-  if (spinT) return;
-  spinT = setInterval(() => {
-    if (!needsSpin()) { clearInterval(spinT); spinT = null; if (active) render(); return; }
-    frameN++; if (active) render();
-  }, 90);
+let spinT = null, frameN = 0, reloading = false, spinVisible = false;
+function needsSpin() {
+  if (S.loading || (E.gallery && (E.gallery.loading || E.gallery.pending)) || E.hover?.g.pending || E.sessions.get(E.shown)?.ready === false) return true;
+  for (const x of E.sessions.values()) if (x.working) return true;
+  return false;
 }
+function spinTick(drawing = active, visible = !EMBED || spinVisible) {
+  if (!needsSpin()) { clearInterval(spinT); spinT = null; return; }
+  frameN++;
+  if (drawing && visible) scheduleRender();
+}
+function ensureSpin() { if (!spinT) spinT = setInterval(spinTick, 90); }
 const spin = () => SPIN[frameN % SPIN.length];
 
 /** Recarga la lista sin congelar la pantalla; `after` restaura la selección. */
@@ -188,7 +214,7 @@ async function reloadAsync(after, silent) {
   const started = profile.now();
   reloading = true; if (!silent) { S.loading = true; ensureSpin(); if (active) render(); }
   deepPrev = null;
-  try { S.projects = await scanAsync(); }
+  try { replaceProjects(await scanAsync()); }
   catch (err) { S.flash = String(err.message).split('\n')[0]; }
   finally { reloading = false; if (!silent) S.loading = false; }
   if (after) after();
@@ -202,13 +228,20 @@ const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
 const sessTag = (s) => (s.parts ? '↻' + s.parts : s.dup ? '#' + s.id.slice(0, 4) : '');
 
 function view() {
+  if (viewMemo && viewMemo.projects === S.projects && viewMemo.query === S.query && viewMemo.hidden === S.showHidden && viewMemo.hits === S.deepHits) return viewMemo.result;
+  const result = computeView();
+  viewMemo = { projects: S.projects, query: S.query, hidden: S.showHidden, hits: S.deepHits, result };
+  return result;
+}
+
+function computeView() {
   // La búsqueda son palabras sueltas, sin importar el orden, mayúsculas ni acentos: «vistas roles» encuentra «Roles y vistas».
   // Cada conversación se compara con proyecto + título + primer mensaje; el proyecto entero sale si lo que se busca está en su nombre o ruta.
   const ws = queryWords(S.query);
   const base = S.projects.filter((p) => S.showHidden || !p.hidden);
-  const vis = (x) => S.showHidden || !CFG.archived.includes(x.id);
+  const vis = (x) => S.showHidden || !archived.has(x.id);
   if (!ws.length) return base.map((p) => ({ p, ss: p.sessions.filter(vis) }));
-  const hitS = (p, x) => matchWords(ws, x._f || (x._f = fold(p.name + ' ' + x.title + ' ' + x.first))) || !!(S.deepHits && S.deepHits.has(x.id));
+  const hitS = (p, x) => matchWords(ws, searchText(p, x)) || !!(S.deepHits && S.deepHits.has(x.id));
   const out = [];
   for (const p of base) {
     const hit = matchWords(ws, p._f || (p._f = fold(p.name + ' ' + p.cwd)));
@@ -238,7 +271,7 @@ function queryChanged() {
     const list = (deepPrev && q.startsWith(deepPrev.q) ? all.filter((x) => deepPrev.hits.has(x.id)) : all).filter((x) => x.file);
     const idOf = new Map(list.map((x) => [x.file, x.id]));
     S.deepHits = hits; // se va llenando: los aciertos aparecen en la lista según se encuentran
-    const job = deepsearch.deepSearch(list.map((x) => x.file), q, (file) => { if (tok !== deepTok) return; hits.add(idOf.get(file)); if (active) scheduleRender(); });
+    const job = deepsearch.deepSearch(list.map((x) => x.file), q, (file) => { if (tok !== deepTok) return; hits.add(idOf.get(file)); invalidateView(); if (active) scheduleRender(); });
     deepJob = job;
     job.done.then(() => { if (tok === deepTok) { deepPrev = { q, hits }; S.loading = false; deepJob = null; if (active) render(); } });
   }, 250);
@@ -358,14 +391,23 @@ function frame(cols, rows) {
 // ───────────────────────── utilidades de interfaz ─────────────────────────
 // ───────────────────────── modo panel lateral (tmux) ─────────────────────────
 const LIMIT = 8; // sesiones visibles por proyecto antes de "mostrar N más…"
-function flatList() {
+function flatList(embed = EMBED) {
+  const projects = view();
+  if (flatMemo && flatMemo.projects === projects && flatMemo.open === S.open && flatMemo.embed === embed &&
+      flatMemo.more === S.more && flatMemo.size === S.more.size) return flatMemo.result;
+  const result = computeFlatList(projects, embed);
+  flatMemo = { projects, open: S.open, embed, more: S.more, size: S.more.size, result };
+  return result;
+}
+
+function computeFlatList(projects, embed = EMBED) {
   const q = S.query.trim(); const out = [];
-  for (const { p, ss } of view()) {
+  for (const { p, ss } of projects) {
     const open = p.key === S.open || (!!q && ss.length < p.sessions.length);
     out.push({ t: 'p', p, open });
     if (open) {
       out.push({ t: 'n', p });
-      if (EMBED) for (const [key, x] of E.sessions) if (!x.sid && x.cwd === p.cwd) out.push({ t: 'l', p, key, x }); // chat nuevo aún sin historial
+      if (embed) for (const [key, x] of E.sessions) if (!x.sid && x.cwd === p.cwd) out.push({ t: 'l', p, key, x }); // chat nuevo aún sin historial
       const lim = q || S.more.has(p.key) ? ss.length : LIMIT;
       for (const s of ss.slice(0, lim)) out.push({ t: 's', p, s });
       if (ss.length > lim) out.push({ t: 'm', p, n: ss.length - lim });
@@ -427,7 +469,12 @@ function frameTree(W, H) {
   const searchOn = !S.fb && !S.qs && S.prompt === null && !S.help && (S.searching || !!S.query.trim()); // hay una búsqueda en marcha
   const head = [[' » ', C.brand], ['Hop', C.brand + C.bold], ['deck', C.text + C.bold], [' ' + provider.label, C.dim], ['  ' + S.projects.length, C.dim], [S.loading && !searchOn ? '  ' + spin() : '', C.accent], ...liveSummary()];
   // «⌕ / buscar» siempre a la vista, arriba a la derecha (sin la palabra si el título y los chats abiertos ya ocupan el sitio)
-  const headW = head.reduce((a, [t]) => a + strW(t), 0), longHint = ' ⌕ / ' + T.k.find + ' ', hint = headW + strW(longHint) <= W ? longHint : headW + 5 <= W ? ' ⌕ / ' : '';
+  const headW = head.reduce((a, [t]) => a + strW(t), 0);
+  if (EMBED && !searchOn && !(S.fb && !S.qs)) {
+    const spinner = head.findIndex(([t]) => t.startsWith('  ' + spin()));
+    if (spinner >= 0 && head.slice(0, spinner).reduce((n, [t]) => n + strW(t), 0) + 3 <= (headW > W ? W - 1 : W)) spinVisible = true;
+  }
+  const longHint = ' ⌕ / ' + T.k.find + ' ', hint = headW + strW(longHint) <= W ? longHint : headW + 5 <= W ? ' ⌕ / ' : '';
   lines.push(searchOn
     // el cuadro de búsqueda ocupa el lugar del título, arriba, donde se mira primero
     ? fit([[' ⌕ ', C.accent], ...withCursor(S.query, S.searching ? S.qpos : [...S.query].length, S.searching), [S.query ? '' : ' ' + T.searchPh, C.dim]], W)
@@ -470,6 +517,7 @@ function frameTree(W, H) {
     if (S.help) { const t = T.help[r]; lines.push(fit([[t ? ' ' + t : '', r === 0 ? C.accent + C.bold : C.dim]], W)); continue; }
     const e = L[S.coff + r];
     if (!e && searchOn && !L.length && r <= 2) { // búsqueda sin resultados: se dice, y se explica qué hacer
+      if (EMBED && r === 2 && S.loading && (S.deep || S.auto)) spinVisible = true;
       const msg = r === 0 ? [[' ' + T.noRes(S.query.trim()), C.warn]]
         : r === 2 ? [[' ' + ((S.deep || S.auto) ? (S.loading ? spin() + ' ' + T.searchingContent : '') : T.tryContent), C.dim]] : [];
       lines.push(fit(msg, W)); continue;
@@ -491,13 +539,15 @@ function frameTree(W, H) {
       lines.push(fit([mark, ['      ', ''], [T.more(e.n), sel ? C.text : C.dim]], W, base));
     } else if (e.t === 'l') {
       const [mk, mc] = chatMark(e.key);
+      if (EMBED && mk === spin() + ' ' && W >= 20) spinVisible = true;
       lines.push(fit([mark, ['    ', ''], [mk, mc], [T.newChat + ' …', sel ? C.text + C.bold : C.text]], W - 13, base) +
         fit([[''.padEnd(6), ''], [ago(e.x.t0).padStart(6), C.dim], [' ', '']], 13, base));
     } else if (e.t === 'n') {
       lines.push(fit([mark, ['    ＋ ', C.accent], [T.newChat, sel ? C.accent + C.bold : C.accent]], W, base));
     } else {
       const [mk, mc] = chatMark(e.s.id);
-      const arch = CFG.archived.includes(e.s.id), tag = sessTag(e.s);
+      if (EMBED && mk === spin() + ' ' && W >= 20) spinVisible = true;
+      const arch = archived.has(e.s.id), tag = sessTag(e.s);
       const ts = sel ? C.text + C.bold : arch ? C.dim : C.text, inTxt = qWords.length && !matchWords(qWords, fold(e.s.title)); // ⌕: coincide por el proyecto, el primer mensaje o el contenido
       lines.push(fit([mark, ['    ', ''], [mk, mc], ...hl(e.s.title, sq0, ts), ...(inTxt ? [[' ⌕', C.dim]] : [])], W - 13, base) +
         fit([[tag.padEnd(6), C.accent], [ago(e.s.mtime).padStart(6), C.dim], [' ', '']], 13, base));
@@ -508,6 +558,7 @@ function frameTree(W, H) {
   const br = cur && !S.flash ? gitBranch(cur.p.cwd) : '';
   const note = EMBED && E.note;
   const deepOn = S.deep || S.auto;
+  if (EMBED && !S.flash && searchOn && deepOn && S.loading && strW(nHits ? T.found(nHits) : T.noMatch) + 5 <= W) spinVisible = true;
   lines.push(fit(S.flash ? [[' ' + S.flash, C.warn]] : searchOn // durante una búsqueda, esta fila dice cuántos resultados hay y dónde se busca
     ? [[' ', ''], nHits ? [T.found(nHits), C.accent + C.bold] : [T.noMatch, C.warn], deepOn ? [S.loading ? '  ' + spin() + ' ' + T.searchingContent : '  · ' + T.inContent, C.dim] : ['', '']]
     : S.fb ? [[S.prompt !== null ? ' ' + T.mkIn + ' ' : ' ⌂ ', C.dim], [tailFit(S.fb.dir === '' ? T.fbDrives : shortPath(S.fb.dir) + (S.prompt !== null ? path.sep : ''), W - 14), C.accent]] : note ? [[' ' + note.t, C.ok]]
@@ -599,14 +650,26 @@ function reloadKeep() {
 }
 
 function qsItems() {
-  const q = S.qs.q.trim(); const items = [];
+  const version = flatList(), q = S.qs.q.trim();
+  if (qsView !== version) { qsMemo.clear(); qsView = version; }
+  if (qsMemo.has(q)) return qsMemo.get(q);
+  const result = computeQsItems(q);
+  if (qsMemo.size >= 32) qsMemo.delete(qsMemo.keys().next().value);
+  qsMemo.set(q, result);
+  return result;
+}
+
+function computeQsItems(q) {
+  const words = queryWords(q), items = [];
   for (const p of S.projects) {
     if (p.hidden && !S.showHidden) continue;
-    for (const x of p.sessions) { if (CFG.archived.includes(x.id) && !S.showHidden) continue; items.push({ p, s: x }); }
+    for (const x of p.sessions) {
+      if (archived.has(x.id) && !S.showHidden) continue;
+      const sc = q ? fuzzyWords(words, searchText(p, x)) : 0;
+      if (sc >= 0) items.push({ p, s: x, sc });
+    }
   }
-  if (!q) return items.sort((a, b) => b.s.mtime - a.s.mtime).slice(0, 200);
-  return items.map((it) => ({ it, sc: fuzzy(q, it.p.name + ' ' + it.s.title + ' ' + it.s.first) })).filter((x) => x.sc >= 0)
-    .sort((a, b) => b.sc - a.sc || b.it.s.mtime - a.it.s.mtime).slice(0, 200).map((x) => x.it);
+  return items.sort((a, b) => b.sc - a.sc || b.s.mtime - a.s.mtime).slice(0, 200).map(({ p, s }) => ({ p, s }));
 }
 
 function doRename(x, name) {
@@ -804,10 +867,9 @@ function onKeyTree(raw) {
   if (S.help) { S.help = false; return render(); }
   if (k === 'ctrlp' || k === 'f5') { S.qs = S.qs ? null : { q: '', pc: 0, i: 0, off: 0 }; return render(); }
   if (S.qs) {
-    const items = qsItems();
     if (k === 'esc') S.qs = null;
     else if (k === 'enter') {
-      const it = items[S.qs.i]; S.qs = null;
+      const it = qsItems()[S.qs.i]; S.qs = null;
       if (it) {
         S.open = it.p.key; S.query = ''; queryChanged();
         const i = flatList().findIndex((x) => x.t === 's' && x.s.id === it.s.id); if (i >= 0) S.c = i;
@@ -815,7 +877,7 @@ function onKeyTree(raw) {
       }
     }
     else if (k === 'up') S.qs.i = Math.max(0, S.qs.i - 1);
-    else if (k === 'down') S.qs.i = Math.min(items.length - 1, S.qs.i + 1);
+    else if (k === 'down') S.qs.i = Math.min(qsItems().length - 1, S.qs.i + 1);
     else { const r = editBuf(S.qs.q, S.qs.pc, k, raw); if (r) { if (r.s !== S.qs.q) S.qs.i = 0; S.qs.q = r.s; S.qs.pc = r.pos; } }
     return render();
   }
@@ -860,7 +922,7 @@ function onKeyTree(raw) {
     case 'enter': case 'right': case 'l':
       if (!e) break;
       if (e.t === 'p') { S.open = (e.open && k === 'enter') ? null : e.p.key; top(); }
-      else if (e.t === 'm') { S.more.add(e.p.key); }
+      else if (e.t === 'm') { S.more.add(e.p.key); flatMemo = null; }
       else if (e.t === 'l') { const x = E.sessions.get(e.key); if (x) { x.unseen = false; E.shown = e.key; E.focus = 'right'; } return render(); }
       else return launch(e.p, e.t === 's' ? e.s : null);
       break;
@@ -876,9 +938,8 @@ function onKeyTree(raw) {
     case 'R': if (e && e.t === 's') { setPrompt(e.s.title, 'rename'); S.renameTarget = e.s; } break;
     case 'a':
       if (e && e.t === 's') {
-        const i = CFG.archived.indexOf(e.s.id);
-        if (i >= 0) CFG.archived.splice(i, 1); else CFG.archived.push(e.s.id);
-        saveCfg(); S.flash = i >= 0 ? T.unarchMsg : T.archMsg;
+        const added = toggleArchive(e.s.id);
+        saveCfg(); S.flash = added ? T.archMsg : T.unarchMsg;
       }
       break;
     case 'c': {
@@ -898,7 +959,7 @@ function onKeyTree(raw) {
       break;
     case '[': return adjustSidebar(-4);
     case ']': return adjustSidebar(4);
-    case 'H': S.showHidden = !S.showHidden; break;
+    case 'H': S.showHidden = !S.showHidden; invalidateView(); break;
     case 'p': case 'x':
       if (e) {
         const pr = e.p, f = k === 'p' ? 'pinned' : 'hidden';
@@ -1120,9 +1181,27 @@ function sgr(c, fgMode) {
   return `;${base + 8};5;${v}`;
 }
 
+const termRows = new WeakMap();
 function termRow(term, y, width, sel, from = 0) {
-  const buf = term.buffer.active;
-  const line = buf.getLine(buf.viewportY + y);
+  const buf = term.buffer.active, line = buf.getLine(buf.viewportY + y);
+  // xterm 6 guarda los caracteres simples y sus estilos en tres enteros por celda.
+  // Las celdas combinadas o con atributos extendidos usan el dibujo normal.
+  const raw = line?._line, data = raw?._data;
+  if (sel || from || width !== term.cols || !(data instanceof Uint32Array) || data.length !== line.length * 3 ||
+      !raw._combined || !raw._extendedAttrs || Object.keys(raw._combined).length || Object.keys(raw._extendedAttrs).length) {
+    return drawTermRow(term, buf, line, width, sel, from);
+  }
+  let cache = termRows.get(term);
+  if (!cache) { cache = new Map(); termRows.set(term, cache); }
+  const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength), hit = cache.get(raw);
+  if (hit && hit.width === width && hit.bytes.equals(bytes)) return hit.row;
+  if (!hit && cache.size >= term.rows * 2) cache.delete(cache.keys().next().value);
+  const row = drawTermRow(term, buf, line, width, sel, from);
+  cache.set(raw, { width, bytes: Buffer.from(bytes), row });
+  return row;
+}
+
+function drawTermRow(term, buf, line, width, sel, from) {
   let out = '', used = 0, last = null;
   if (line) {
     const cell = buf.getNullCell();
@@ -1578,6 +1657,7 @@ function headerRow(sh, width, sum) {
 }
 
 function renderEmbed() {
+  spinVisible = false;
   const { W, H, SW, GW, rw, rh, th } = embedLayout();
   if (W < 70 || H < 12) { process.stdout.write('\x1b[2J\x1b[H' + T.small); invalidate(); return; }
   const left = SW ? frameTree(SW, rh) : null;
@@ -1591,6 +1671,7 @@ function renderEmbed() {
   const gRows = E.gallery ? galleryRows(rw, th) : null;
   const hv = !E.gallery && sh && sh.ready && E.hover && !E.hover.g.loading && E.hover.g.images.length ? E.hover : null;
   const pop = hv ? hoverPopup(hv, rw, th) : null;
+  if (gRows ? E.gallery.loading || E.gallery.pending : sh && (!sh.ready || (pop && hv.g.pending))) spinVisible = true;
   const popRow = (ty) => (pop && ty >= pop.top && ty < pop.top + pop.rows.length
     ? termRow(sh.term, ty, pop.left, selRange(ty, rw)) + pop.rows[ty - pop.top] + termRow(sh.term, ty, rw - pop.left - pop.bw, selRange(ty, rw), pop.left + pop.bw)
     : null);
@@ -1646,7 +1727,7 @@ function scheduleRender() {
   E.pend = setTimeout(() => { E.pend = null; render(); }, 16);
 }
 
-function embedLive() { S.live = new Set([...E.sessions.keys(), ...[...E.sessions.values()].map((x) => x.sid).filter(Boolean)]); }
+function embedLive() { invalidateView(); S.live = new Set([...E.sessions.keys(), ...[...E.sessions.values()].map((x) => x.sid).filter(Boolean)]); }
 
 function embedLaunch(project, session) {
   if (!fs.existsSync(project.cwd)) { flash(T.missing + ': ' + shortPath(project.cwd)); return; }
@@ -1970,9 +2051,8 @@ function pollChats() {
     if (x.unseen && E.shown === key && E.focus === 'right') { x.unseen = false; changed = true; }
   }
   if (E.note && E.note.until < now) { E.note = null; changed = true; }
-  if (changed) { if (x_any(E)) ensureSpin(); render(); }
+  if (changed) { if (needsSpin()) ensureSpin(); render(); }
 }
-const x_any = (e) => [...e.sessions.values()].some((x) => x.working);
 
 function embedResize() {
   invalidate(); stopSelScroll(); E.sel = null; // al cambiar el ancho las líneas se reajustan: la selección ya no marcaría lo mismo
@@ -2079,7 +2159,7 @@ function watchShutdown() {
 }
 
 function load(keepKey) {
-  S.projects = scan();
+  replaceProjects(scan());
   if (keepKey) { const i = S.projects.findIndex((p) => p.key === keepKey); if (i >= 0) S.pi = i; }
 }
 
@@ -2190,7 +2270,7 @@ function onKey(raw) {
     case 'n': if (cur) return launch(cur.p, null); break;
     case '/': S.searching = true; S.focus = 0; break;
     case 'r': reloadAsync(() => { const i = view().findIndex((x) => cur && x.p.key === cur.p.key); if (i >= 0) S.pi = i; }); break;
-    case 'H': S.showHidden = !S.showHidden; break;
+    case 'H': S.showHidden = !S.showHidden; invalidateView(); break;
     case 'p': case 'x':
       if (cur) {
         const pr = cur.p; toggleProject(pr, k === 'p' ? 'pinned' : 'hidden');
@@ -2311,7 +2391,7 @@ async function run() {
   splash(0, 0);
   const tick = setInterval(() => { frameN++; splash(prog[0], prog[1]); }, 90);
   const prog = [0, 0];
-  try { S.projects = await scanAsync((d, t) => { prog[0] = d; prog[1] = t; }); }
+  try { replaceProjects(await scanAsync((d, t) => { prog[0] = d; prog[1] = t; })); }
   finally { clearInterval(tick); invalidate(); }
   if (SIDEBAR || EMBED) {
     S.open = S.projects[0] && S.projects[0].key;
@@ -2730,7 +2810,7 @@ else {
   module.exports = {
     cw, strW, fit, clean, hl, gitRows, gitInfo, toggleGit, imageExt, exportImages, safeId, findClaude, install, backupProfile, loadCfg, createShutdown, ago, tidy, fuzzy, wrapText, parseKeys, KEYMAP, isType, T, S, CFG, E,
     readSession, buildProject, scan, scanAsync, finishScan, sortProjects, projectDirs,
-    view, flatList, stripBlock, targets, offerShortcut, uninstallAll, commandName, suggestCommand, parseTermReplies, sixelOn, SNIP, MARK_A, MARK_B, toggleProject, cacheLoad, selNorm,
+    view, flatList, computeView, computeFlatList, qsItems, replaceProjects, invalidateView, embedLive, toggleArchive, archived, spinTick, scheduleRender, termRow, stripBlock, targets, offerShortcut, uninstallAll, commandName, suggestCommand, parseTermReplies, sixelOn, SNIP, MARK_A, MARK_B, toggleProject, cacheLoad, selNorm,
     decodePNG, decodeImage, scaleBox, fitSize, halfBlocks, collectImages, extractImages,
     onMouse, dragPanel, panelLimits, embedLayout, sessTag, editBuf, normalizeKeys, stripJsonc, wtCtrlV, openExternal, listDrives, fbNames, fbOpen, fbRows, sidebarMouse, toggleTheme, gitBranch, imageMarkerAt, codexMarkerOffset, shownSession, linkChats, findImageByNumber: images.findImageByNumber,
   };
