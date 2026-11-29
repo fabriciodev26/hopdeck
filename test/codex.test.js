@@ -186,17 +186,41 @@ test('shortcuts: both providers installed once with a backup and removable block
   assert.equal(fs.readFileSync(profile, 'utf8').trim(), '# existing profile');
 });
 
-test('PowerShell shortcuts select each provider and forward arguments unchanged', { skip: process.platform !== 'win32' }, () => {
+test('PowerShell shortcuts select providers and forward arguments or redirected input', { skip: process.platform !== 'win32', timeout: 45000 }, async (t) => {
+  const { findExecutable } = require('../lib/executable');
+  const { writeText } = require('../lib/textfile');
   const bin = path.join(root, 'shortcut-bin'); fs.mkdirSync(bin);
   const record = path.join(bin, 'record.js');
-  fs.writeFileSync(record, 'console.log(JSON.stringify(process.argv.slice(2)))');
+  fs.writeFileSync(record, `const args = process.argv.slice(2);
+if (process.env.HOPDECK_TEST_PIPE) args.push(require('fs').readFileSync(0, 'utf8').trim());
+console.log('HOPDECK_RECORD ' + JSON.stringify(args));`);
   for (const name of ['claude', 'codex']) fs.writeFileSync(path.join(bin, name + '.cmd'), `@echo off\r\n"${process.execPath}" "${record}" ${name} %*\r\n`);
   const script = path.join(root, 'check-shortcuts.ps1');
-  fs.writeFileSync(script, 'function hopdeck { ConvertTo-Json -Compress -InputObject @($args) }\n' + require('../bin/hopdeck').SNIP.pwsh + '\nclaude\ncodex\nclaude --version\ncodex exec "hello world"\n');
+  writeText(script, ('function hopdeck { "HOPDECK_RECORD " + (ConvertTo-Json -Compress -InputObject @($args)) }\n' +
+    require('../bin/hopdeck').SNIP.pwsh + '\nclaude\ncodex\nclaude --version\ncodex exec "hello world"\n$env:HOPDECK_TEST_PIPE = "1"\n"piped" | claude\n').replace(/\n/g, '\r\n'), { bom: true });
   const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') || 'PATH';
-  const output = cp.execFileSync('pwsh', ['-NoProfile', '-File', script], { encoding: 'utf8', env: { ...cleanHopdeckEnv(), HOPDECK_SKIP: '', [pathKey]: bin + path.delimiter + process.env[pathKey] }, windowsHide: true });
-  const results = output.trim().split(/\r?\n/).map(JSON.parse);
-  assert.deepEqual(results, [['--provider', 'claude'], ['--provider', 'codex'], ['claude', '--version'], ['codex', 'exec', 'hello world']]);
+  const env = { ...cleanHopdeckEnv(), HOPDECK_SKIP: '', [pathKey]: bin + path.delimiter + process.env[pathKey] };
+  const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script];
+  const records = (out) => [...out.matchAll(/HOPDECK_RECORD (\[[^\r\n]*?\])/g)].map((m) => JSON.parse(m[1]));
+  for (const name of ['powershell', 'pwsh']) {
+    const exe = findExecutable(name);
+    await t.test(name, { skip: !exe }, async () => {
+      const output = cp.execFileSync(exe, args, { encoding: 'utf8', env, windowsHide: true, timeout: 10000 });
+      assert.deepEqual(records(output), [['claude'], ['codex'], ['claude', '--version'], ['codex', 'exec', 'hello world'], ['claude', 'piped']]);
+      const pty = require('@lydell/node-pty');
+      const p = pty.spawn(exe, args, { cols: 160, rows: 24, cwd: root, env });
+      let terminal = '', timer;
+      p.onData((data) => { terminal += data; });
+      try {
+        const code = await new Promise((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(name + ' shortcut test timed out')), 10000);
+          p.onExit((event) => resolve(event.exitCode));
+        });
+        assert.equal(code, 0, terminal);
+        assert.deepEqual(records(terminal), [['--provider', 'claude'], ['--provider', 'codex'], ['claude', '--version'], ['codex', 'exec', 'hello world'], ['claude', 'piped']]);
+      } finally { clearTimeout(timer); try { p.kill(); } catch { /* already exited */ } }
+    });
+  }
 });
 
 test('POSIX shortcuts select each provider and preserve arguments in real terminals', { skip: process.platform === 'win32', timeout: 45000 }, async (t) => {

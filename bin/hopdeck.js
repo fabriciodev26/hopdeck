@@ -33,6 +33,11 @@ const { collectImages, decodePNG, decodeImage, scaleBox, fitSize, halfBlocks } =
 const { parseKeys, KEYMAP, printable, editBuf, normalizeKeys, isCopyKey } = require('../lib/keys');
 const { stripJsonc, wtCtrlV, wtSettingsFile } = require('../lib/windows-terminal');
 
+const { cmdLine } = require('../lib/winshell');
+const { readText, writeText } = require('../lib/textfile');
+const { isWSL } = require('../lib/wsl');
+const { copyText } = require('../lib/clipboard');
+
 const profile = require('../lib/profile');
 profile.mark('moduleLoaded');
 
@@ -634,14 +639,17 @@ const newFolderBase = () => (S.fb && S.fb.dir ? S.fb.dir : os.homedir());
 
 // ── Selector de carpetas: se navega con flechas desde ~ y se elige dónde abrir el chat ──
 const FB_SKIP = new Set(['AppData', 'Application Data', 'Local Settings', 'Cookies', 'NetHood', 'PrintHood', 'Recent', 'SendTo', 'Start Menu', 'Templates', 'node_modules', '$Recycle.Bin', 'System Volume Information']);
-function listDrives() { // Windows: letras de unidad disponibles
-  const out = [];
-  for (let c = 65; c <= 90; c++) { const r = String.fromCharCode(c) + ':\\'; try { if (fs.existsSync(r)) out.push(r); } catch { /* */ } }
-  return out;
+function listDrives(onDrive, { access = fs.promises.access, timeout = 1500 } = {}) {
+  for (let c = 65; c <= 90; c++) {
+    const root = String.fromCharCode(c) + ':\\';
+    let expired = false;
+    const timer = setTimeout(() => { expired = true; }, timeout);
+    access(root).then(() => { clearTimeout(timer); if (!expired) onDrive(root); }, () => clearTimeout(timer));
+  }
 }
 /** Subcarpetas visibles de `dir` (ocultas y carpetas de sistema solo si `hid`). dir === '' → unidades de Windows. */
 function fbNames(dir, hid) {
-  if (dir === '') return listDrives();
+  if (dir === '') return [];
   try {
     return fs.readdirSync(dir, { withFileTypes: true })
       .filter((d) => {
@@ -660,6 +668,17 @@ function fbOpen(dir, sel) {
   S.fb = { dir, names: fbNames(dir, hid), i: 0, off: 0, hid, q: '', qp: 0, filt: false };
   const rows = fbRows(), j = sel ? rows.findIndex((r) => r.k === 'dir' && r.n === sel) : -1;
   S.fb.i = j >= 0 ? j : 0;
+  if (dir === '') {
+    const f = S.fb;
+    listDrives((root) => {
+      if (S.fb !== f) return;
+      const current = (f.i || f.names.includes(sel)) ? fbRows()[f.i]?.n : null;
+      const selected = root === sel && !f.q ? sel : current;
+      f.names.push(root); f.names.sort();
+      f.i = Math.max(0, fbRows().findIndex((row) => row.n === selected));
+      render();
+    });
+  }
 }
 function fbRows() {
   const f = S.fb, r = [];
@@ -718,7 +737,7 @@ function fbKey(k, raw) {
   else if (k === ' ') return fbChoose();
   else if (k === 'n' && f.dir !== '') setPrompt('', 'folder');
   else if (k === '/') { f.filt = true; f.qp = [...f.q].length; }
-  else if (k === '.') { const sel = (fbRows()[f.i] || {}).n; f.hid = !f.hid; f.names = fbNames(f.dir, f.hid); f.i = Math.max(0, fbRows().findIndex((r) => r.k === 'dir' && r.n === sel)); f.off = 0; }
+  else if (k === '.') { const sel = (fbRows()[f.i] || {}).n; f.hid = !f.hid; if (f.dir !== '') f.names = fbNames(f.dir, f.hid); f.i = Math.max(0, fbRows().findIndex((r) => r.k === 'dir' && r.n === sel)); f.off = 0; }
   else if (k === '~') fbOpen(os.homedir());
   render();
 }
@@ -1125,12 +1144,12 @@ async function imagesOf(x) {
 }
 
 /** Abre un archivo o carpeta con el programa por defecto del sistema. */
-function openExternal(target) {
-  if (process.env.HOPDECK_OPEN_LOG) { try { fs.appendFileSync(process.env.HOPDECK_OPEN_LOG, target + '\n'); } catch { /* */ } return; } // pruebas: no se abre ningún visor
-  const quiet = (cmd, args) => { try { const c = cp.spawn(cmd, args, { stdio: 'ignore', detached: true, windowsHide: true }); c.on('error', () => {}); c.unref(); } catch { /* */ } };
-  if (WIN) quiet('cmd', ['/c', 'start', '', target]);
-  else if (process.platform === 'darwin') quiet('open', [target]);
-  else if (process.env.WSL_DISTRO_NAME) { try { quiet('explorer.exe', [cp.execFileSync('wslpath', ['-w', target], { encoding: 'utf8' }).trim()]); } catch { quiet('xdg-open', [target]); } }
+function openExternal(target, { platform = process.platform, env = process.env, spawn = cp.spawn } = {}) {
+  if (env.HOPDECK_OPEN_LOG) { try { fs.appendFileSync(env.HOPDECK_OPEN_LOG, target + '\n'); } catch { /* */ } return; } // pruebas: no se abre ningún visor
+  const quiet = (cmd, args) => { try { const c = spawn(cmd, args, { stdio: 'ignore', detached: true, windowsHide: true, shell: false }); c.on('error', () => {}); c.unref(); } catch { /* */ } };
+  if (platform === 'win32') quiet('explorer.exe', [target]);
+  else if (platform === 'darwin') quiet('open', [target]);
+  else if (isWSL({ platform, env })) { try { quiet('explorer.exe', [cp.execFileSync('wslpath', ['-w', target], { encoding: 'utf8' }).trim()]); } catch { quiet('xdg-open', [target]); } }
   else quiet('xdg-open', [target]);
 }
 
@@ -1159,7 +1178,7 @@ function exportImages(images) {
     return ext ? f : null; // lo que no es una imagen reconocible se guarda como .bin y no se abre
   }) };
 }
-function cleanExports() { for (const d of EXPORT_DIRS) { try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* */ } } EXPORT_DIRS.clear(); }
+function cleanExports() { for (const d of EXPORT_DIRS) { try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch { /* */ } } EXPORT_DIRS.clear(); }
 
 async function openGallery(project, x) {
   const g = { project, title: x.title, file: x.file, id: x.id, images: [], i: 0, loading: true, pending: false, dec: new Map(), cache: new Map() };
@@ -1571,13 +1590,14 @@ function embedLaunch(project, session) {
   if (ex) { const x = E.sessions.get(ex); x.unseen = false; E.shown = ex; E.focus = 'right'; render(); return; }
   const { pty, Terminal } = E.deps; const { rw, th } = embedLayout();
   const args = provider.launchArgs(session, extraArgs);
-  const win = WIN && !/\.exe$/i.test(bin);
+  if (WIN && !/\.(exe|com|cmd|bat)$/i.test(bin)) return flash(T.winUnsupported(shortPath(bin)));
+  const batch = WIN && /\.(cmd|bat)$/i.test(bin);
   const env = { ...process.env, HOPDECK_SKIP: '1', HOPDECK_INSIDE: '1', TERM: 'xterm-256color', COLORTERM: 'truecolor' };
   let p;
   try {
-    p = pty.spawn(win ? (process.env.ComSpec || 'cmd.exe') : bin, win ? ['/d', '/c', bin, ...args] : args,
+    p = pty.spawn(batch ? (process.env.ComSpec || 'cmd.exe') : bin, batch ? `/d /s /c "${cmdLine(bin, args)}"` : args,
       { name: 'xterm-256color', cols: rw, rows: th, cwd: project.cwd, env });
-  } catch (e) { flash(String(e.message).split('\n')[0]); return; }
+  } catch (e) { flash(e.code === 'HOPDECK_CMD_LINE' ? T.winBadArgs : String(e.message).split('\n')[0]); return; }
   const term = new Terminal({ cols: rw, rows: th, allowProposedApi: true, scrollback: 2000 });
   const sess = { p, term, cursorHidden: false, ready: false, lastData: Date.now(), quietUntil: 0, working: false, busy: false, unseen: false, title: session ? session.title : T.newChat, t0: Date.now(), project: project.name, cwd: project.cwd, sid: session ? session.id : null, closing: false, branch: gitBranch(project.cwd) };
   if (provider.isCodex) sess.knownIds = new Set(project.sessions.map((s) => s.id));
@@ -1653,17 +1673,6 @@ function selEdge(sh, row) {
   if (dir && sh.term.buffer.active.type !== 'alternate') { if (!selTimer) { selTimer = setInterval(selScrollTick, 60); selScrollTick(); } }
   else if (selTimer) { clearInterval(selTimer); selTimer = null; }
 }
-/** Copia al portapapeles: OSC 52 (la mayoría de terminales) + comando del sistema como respaldo. */
-function copyText(t) {
-  if (process.env.HOPDECK_COPY_LOG) { try { fs.appendFileSync(process.env.HOPDECK_COPY_LOG, JSON.stringify(t) + '\n'); } catch { /* */ } return; } // pruebas: se anota en un archivo y no se toca el portapapeles
-  try { process.stdout.write(`\x1b]52;c;${Buffer.from(t).toString('base64')}\x07`); } catch { /* */ }
-  const run = (cmd, args) => { try { const c = cp.spawn(cmd, args, { stdio: ['pipe', 'ignore', 'ignore'] }); c.on('error', () => {}); c.stdin.on('error', () => {}); c.stdin.end(t); } catch { /* */ } };
-  if (process.platform === 'darwin') run('pbcopy', []);
-  else if (WIN) run('powershell', ['-NoProfile', '-Command', '[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())']);
-  else if (process.env.WAYLAND_DISPLAY) run('wl-copy', []);
-  else run('xclip', ['-selection', 'clipboard']);
-}
-
 function scrollSession(sh, lines) { // lines > 0 = hacia arriba
   if (!sh || sh.term.buffer.active.type === 'alternate') return;
   sh.term.scrollLines(-lines);
@@ -1853,6 +1862,7 @@ function closeChat(key) {
     S.confirmClose = { key, until: Date.now() + 4000 }; return flash(T.confirmClose);
   }
   S.confirmClose = null; x.closing = true;
+  if (WIN) killTree(x.p.pid);
   try { x.p.kill(); } catch { /* ya terminó */ }
   flash(T.closed(x.title));
 }
@@ -1896,19 +1906,15 @@ function embedResize() {
   render();
 }
 
+function killTree(...pids) {
+  const ids = pids.filter((pid) => Number.isInteger(pid) && pid > 0);
+  if (!ids.length) return;
+  try { cp.spawnSync('taskkill.exe', [...ids.flatMap((pid) => ['/PID', String(pid)]), '/T', '/F'],
+    { stdio: 'ignore', windowsHide: true, timeout: 5000 }); } catch { /* */ }
+}
 function embedKillAll() {
-  if (WIN) {
-    // node-pty enumerates console processes asynchronously before killing them. quit()
-    // exits immediately, so that enumeration may never finish and leave ConPTY open.
-    // Stop all owned process trees before releasing the PTYs and exiting the hub.
-    const pids = [...E.sessions.values()].map((sess) => sess.p.pid).filter((pid) => Number.isInteger(pid) && pid > 0);
-    if (pids.length) {
-      try {
-        cp.spawnSync('taskkill.exe', [...pids.flatMap((pid) => ['/PID', String(pid)]), '/T', '/F'],
-          { stdio: 'ignore', windowsHide: true, timeout: 5000 });
-      } catch { /* still release the PTYs below */ }
-    }
-  }
+  // quit() puede salir antes de que node-pty termine de enumerar los procesos de ConPTY.
+  if (WIN) killTree(...[...E.sessions.values()].map((sess) => sess.p.pid));
   for (const sess of E.sessions.values()) { try { sess.p.kill(); } catch { /* */ } }
 }
 
@@ -1997,6 +2003,7 @@ async function launch(project, session) {
   if (!fs.existsSync(project.cwd)) { flash(T.missing + ': ' + shortPath(project.cwd)); return; }
   const bin = findClaude(provider.id);
   if (!bin) { flash(T.noClaude); return; }
+  if (WIN && !/\.(exe|com|cmd|bat)$/i.test(bin)) return flash(T.winUnsupported(shortPath(bin)));
   leave();
   process.stdout.write('\x1b[2J\x1b[H');
   const args = provider.launchArgs(session, extraArgs);
@@ -2004,13 +2011,14 @@ async function launch(project, session) {
   const onInt = () => { /* Ctrl-C es del proceso hijo */ };
   process.on('SIGINT', onInt);
   let res;
-  if (WIN && /\.(cmd|bat)$/i.test(bin)) { // los .cmd necesitan shell: una sola cadena evita DEP0190
-    const q = (x) => (/^[\w.:\\/=@-]+$/.test(x) ? x : `"${x.replace(/"/g, '\\"')}"`);
-    res = cp.spawnSync([`"${bin}"`, ...args.map(q)].join(' '), { ...opts, shell: true });
-  } else res = cp.spawnSync(bin, args, opts);
+  try {
+    res = WIN && /\.(cmd|bat)$/i.test(bin)
+      ? cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${cmdLine(bin, args)}"`], { windowsVerbatimArguments: true, ...opts })
+      : cp.spawnSync(bin, args, opts);
+  } catch (error) { res = { error }; }
   process.removeListener('SIGINT', onInt);
   if (res.error) {
-    process.stdout.write(`\n${C.warn}${res.error.message}${R}\n${C.dim}${T.pressKey}${R}\n`);
+    process.stdout.write(`\n${C.warn}${res.error.code === 'HOPDECK_CMD_LINE' ? T.winBadArgs : res.error.message}${R}\n${C.dim}${T.pressKey}${R}\n`);
     process.stdin.setRawMode(true); process.stdin.resume();
     process.stdin.once('data', () => { process.stdin.setRawMode(false); process.stdin.pause(); back(project.key); });
     return;
@@ -2197,8 +2205,14 @@ function doctor() {
   else if (deps) ok(T.dcEmbed);
   else bad(T.dcNone, WIN ? T.dcNoneWin : T.dcNoneUnix);
   let wrapped = false;
-  for (const t of targets()) { try { const txt = fs.readFileSync(t.file, 'utf8'); if (txt.includes(MARK_A) && txt.includes('hopdeck --provider codex')) wrapped = true; } catch { /* */ } }
+  for (const t of targets()) { try { const { text: txt } = readText(t.file); if (txt.includes(MARK_A) && txt.includes('hopdeck --provider codex')) wrapped = true; } catch { /* */ } }
   wrapped ? ok(T.dcShort) : bad(T.dcNoShort, findClaude('hopdeck') ? T.dcNoShortHint : T.dcNoCmdHint); // sin el comando en el PATH, "hopdeck shortcut on" no existe todavía
+  if (WIN) {
+    try {
+      const policy = cp.execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Get-ExecutionPolicy'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 }).trim();
+      if (/^(Restricted|AllSigned)$/i.test(policy)) bad(T.dcPolicy(policy), T.dcPolicyHint);
+    } catch { /* */ }
+  }
   ok(T.dcPrefs(shortPath(CFG_FILE), shortPath(CACHE_FILE)));
   if (process.env.WT_SESSION) { // dentro de Windows Terminal: Ctrl+V solo pega texto y no deja pegar imágenes
     const f = wtSettingsFile(); let st = null;
@@ -2243,8 +2257,12 @@ ${MARK_B}
 `,
   pwsh: `${MARK_A}
 function claude {
-  if ($args.Count -eq 0 -and -not $env:HOPDECK_SKIP -and (Get-Command hopdeck -ErrorAction SilentlyContinue)) { hopdeck }
-  else { & (Get-Command claude -CommandType Application | Select-Object -First 1).Source @args }
+  if ($args.Count -eq 0 -and -not $env:HOPDECK_SKIP -and -not $MyInvocation.ExpectingInput -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected -and (Get-Command hopdeck -ErrorAction SilentlyContinue)) { hopdeck }
+  else {
+    $cli = (Get-Command claude -CommandType Application | Select-Object -First 1).Source
+    if ($MyInvocation.ExpectingInput) { $input | & $cli @args }
+    else { & $cli @args }
+  }
 }
 ${MARK_B}
 `,
@@ -2260,9 +2278,12 @@ for (const kind of Object.keys(SNIP)) {
 }
 
 function stripBlock(txt) {
-  const a = txt.indexOf(MARK_A), b = txt.indexOf(MARK_B);
+  const a = txt.indexOf(MARK_A), b = txt.indexOf(MARK_B, a + MARK_A.length);
   if (a < 0 || b < 0) return txt;
-  return (txt.slice(0, a) + txt.slice(b + MARK_B.length)).replace(/\n{3,}/g, '\n\n').replace(/^\n+/, '');
+  const start = txt.slice(0, a);
+  const addedEol = /^ added newline\r?\n/.test(txt.slice(a + MARK_A.length));
+  const end = txt.slice(b + MARK_B.length).replace(/^\r?\n/, '');
+  return (addedEol ? start.replace(/\r?\n$/, '') : start) + end;
 }
 
 function targets() {
@@ -2274,7 +2295,7 @@ function targets() {
   if (WIN) {
     for (const exe of ['pwsh', 'powershell']) {
       try {
-        const out = cp.execSync(`${exe} -NoProfile -Command "$PROFILE.CurrentUserCurrentHost"`, { stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 }).toString().trim();
+        const out = cp.execFileSync(exe + '.exe', ['-NoProfile', '-Command', '[Console]::OutputEncoding=[Text.Encoding]::UTF8; $PROFILE.CurrentUserCurrentHost'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 }).trim();
         if (out) add(out, 'pwsh');
       } catch { /* no instalado */ }
     }
@@ -2305,15 +2326,25 @@ function install(remove, list = targets(), quiet = false) {
   const done = [], baks = [];
   for (const t of list) {
     try {
-      let txt = null; try { txt = fs.readFileSync(t.file, 'utf8'); } catch { /* nuevo */ }
-      if (remove && (txt === null || !txt.includes(MARK_A))) continue; // no hay nada que quitar: el archivo no se toca
-      const before = txt || '';
+      let meta;
+      try { meta = readText(t.file); }
+      catch (e) {
+        if (e.code !== 'ENOENT') throw e;
+        meta = { text: '', eol: WIN && t.kind === 'pwsh' ? '\r\n' : '\n', bom: WIN && t.kind === 'pwsh' };
+      }
+      const before = meta.text;
+      if (remove && !before.includes(MARK_A)) continue;
       let out = stripBlock(before);
-      if (!remove) out = (out && !out.endsWith('\n') ? out + '\n' : out) + (out ? '\n' : '') + SNIP[t.kind];
+      if (!remove) {
+        // Registra solo el salto añadido para poder quitarlo sin tocar los saltos del perfil.
+        const addEol = out && !out.endsWith('\n');
+        const snippet = addEol ? SNIP[t.kind].replace(MARK_A, MARK_A + ' added newline') : SNIP[t.kind];
+        out += (addEol ? meta.eol : '') + snippet.replace(/\n/g, meta.eol);
+      }
       if (out !== before) {
         const bak = backupProfile(t.file); if (bak) baks.push(bak);
         fs.mkdirSync(path.dirname(t.file), { recursive: true });
-        fs.writeFileSync(t.file, out);
+        writeText(t.file, out, meta);
       }
       done.push(t.file);
     } catch (e) { log(`${C.warn}✗ ${t.file}: ${e.message}${R}`); }
@@ -2361,7 +2392,7 @@ async function uninstallAll({ yes = false, list = targets() } = {}) {
 
 // ── Primer arranque: ofrecer que escribir `claude` abra Hopdeck ──
 const markAsked = () => { CFG.shortcutAsked = true; saveCfg(); };
-const hasShortcut = (list) => list.some((t) => { try { return fs.readFileSync(t.file, 'utf8').includes(MARK_A); } catch { return false; } });
+const hasShortcut = (list) => list.some((t) => { try { return readText(t.file).text.includes(MARK_A); } catch { return false; } });
 
 /** Espera una tecla; `accept(k)` devuelve el valor a entregar, o undefined para seguir esperando. Ctrl+C sale. */
 function readKey(accept) {
@@ -2534,6 +2565,6 @@ else {
     readSession, buildProject, scan, scanAsync, finishScan, sortProjects, projectDirs,
     view, flatList, stripBlock, offerShortcut, uninstallAll, commandName, suggestCommand, parseTermReplies, sixelOn, SNIP, MARK_A, MARK_B, toggleProject, cacheLoad, selNorm,
     decodePNG, decodeImage, scaleBox, fitSize, halfBlocks, collectImages, extractImages,
-    onMouse, dragPanel, panelLimits, embedLayout, sessTag, editBuf, normalizeKeys, stripJsonc, wtCtrlV, fbNames, fbOpen, fbRows, sidebarMouse, toggleTheme, gitBranch, imageMarkerAt, codexMarkerOffset, shownSession, linkChats, findImageByNumber: images.findImageByNumber,
+    onMouse, dragPanel, panelLimits, embedLayout, sessTag, editBuf, normalizeKeys, stripJsonc, wtCtrlV, openExternal, listDrives, fbNames, fbOpen, fbRows, sidebarMouse, toggleTheme, gitBranch, imageMarkerAt, codexMarkerOffset, shownSession, linkChats, findImageByNumber: images.findImageByNumber,
   };
 }

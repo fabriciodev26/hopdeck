@@ -3,7 +3,7 @@ if (process.argv[2] === '--version') { console.log('claude test'); process.exit(
 const mode = process.env.FAKE_MODE || '';
 if (mode === 'alt') process.stdout.write('\x1b[?1049h\x1b[2J\x1b[HALT SCREEN\r\n'); // pantalla alternativa, como Claude a pantalla completa
 if (mode === 'mouse') process.stdout.write('\x1b[?1000h\x1b[?1006h'); // Claude captura el ratón
-process.stdout.write((process.env.FAKE_BANNER ? '\x1b[1m' : '\x1b[1;38;2;217;119;87m') + (process.env.FAKE_BANNER || '» FAKE CLAUDE') + '\x1b[0m' + (process.env.FAKE_BANNER ? '' : ' args=' + process.argv.slice(2).join(' ')) + '\n> '); // con FAKE_BANNER (capturas del README) no se muestran los argumentos
+process.stdout.write((process.env.FAKE_BANNER ? '\x1b[1m' : '\x1b[1;38;2;217;119;87m') + (process.env.FAKE_BANNER || '» FAKE CLAUDE') + '\x1b[0m' + (process.env.FAKE_BANNER ? '' : ' args=' + (process.env.FAKE_JSON_ARGS ? JSON.stringify(process.argv.slice(2)) : process.argv.slice(2).join(' '))) + '\n> '); // con FAKE_BANNER (capturas del README) no se muestran los argumentos
 let buf = '';
 let busyTimer = null;
 let frame = 0;

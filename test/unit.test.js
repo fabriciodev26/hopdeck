@@ -776,13 +776,13 @@ test('URL clicks: wide characters, wrapped URLs, punctuation and allowed protoco
   assert.equal(webUrl('https://example.com/\ncommand'), null);
   assert.equal(webUrl('https://'), null);
   const calls = [], spawn = (...args) => { calls.push(args); return { on() {}, unref() {} }; };
-  for (const [platform, env, command] of [['win32', {}, 'explorer.exe'], ['darwin', {}, 'open'], ['linux', {}, 'xdg-open'], ['linux', { WSL_DISTRO_NAME: 'test' }, 'explorer.exe']]) {
-    assert.equal(openUrl(url, { platform, env, spawn }), true);
+  for (const [platform, env, command, release] of [['win32', {}, 'explorer.exe'], ['darwin', {}, 'open'], ['linux', {}, 'xdg-open'], ['linux', { WSL_DISTRO_NAME: 'test' }, 'explorer.exe'], ['linux', {}, 'explorer.exe', '6.6-microsoft']]) {
+    assert.equal(openUrl(url, { platform, env, spawn, readFile: () => release || '6.6-generic' }), true);
     const [actual, args, options] = calls.at(-1);
     assert.equal(actual, command); assert.deepEqual(args, [url]); assert.equal(options.shell, false);
   }
   assert.equal(openUrl('file:///tmp/example', { spawn }), false);
-  assert.equal(calls.length, 4, 'rejected schemes never launch a process');
+  assert.equal(calls.length, 5, 'rejected schemes never launch a process');
   term.dispose();
 });
 
@@ -1144,4 +1144,137 @@ test('deepsearch: varios archivos en paralelo, aciertos en directo y cancelació
   await deep.deepSearch([], 'x', () => assert.fail('sin archivos no hay aciertos')).done;
   const late = [], j3 = deep.deepSearch(files, 'palabra-secreta', (f) => late.push(f)); j3.cancel(); await j3.done;
   assert.ok(late.length <= 3, 'tras cancelar no llegan más aciertos');
+});
+
+test('cmdLine protects cmd metacharacters and preserves CRT argument boundaries', () => {
+  const { cmdLine } = require('../lib/winshell');
+  const args = ['hello world', 'a\\"b', 'trail\\', '&^%!', ''];
+  assert.equal(cmdLine(String.raw`C:\Program Files (x86)\@R&D %PATH% ^!\claude.cmd`, args),
+    String.raw`C:\Program^ Files^ ^(x86^)\@R^&D^ ^%PATH^%^ ^^^!\claude.cmd ^^^"hello^^^ world^^^" ^^^"a\\\^^^"b^^^" ^^^"trail\\^^^" ^^^"^^^&^^^^^^^%^^^!^^^" ^^^"^^^"`);
+  assert.equal(cmdLine(String.raw`C:\Program Files (x86)\@R&D\claude.bat`, args),
+    String.raw`"C:\Program Files (x86)\@R&D\claude.bat" ^"hello^ world^" ^"a\\\^"b^" ^"trail\\^" ^"^&^^^%^!^" ^"^"`);
+});
+
+test('profile text round-trips with BOMs, non-ASCII characters and original line endings', (t) => {
+  const { readText, writeText } = require('../lib/textfile');
+  const d = tmp('hopdeck-text-'); t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  const file = path.join(d, 'profile.ps1');
+  for (const [encoding, bomHex, eol] of [['utf16le', 'fffe', '\r\n'], ['utf16be', 'feff', '\r\n'], ['utf8', 'efbbbf', '\r\n'], ['utf8', '', '\n']]) {
+    const text = 'José 🐸' + eol + '# Málaga' + eol;
+    const body = encoding === 'utf16be' ? Buffer.from(text, 'utf16le').swap16() : Buffer.from(text, encoding);
+    const original = Buffer.concat([Buffer.from(bomHex, 'hex'), body]);
+    fs.writeFileSync(file, original);
+    const meta = readText(file);
+    assert.deepEqual(meta, { text, encoding, bom: !!bomHex, eol });
+    writeText(file, text, meta);
+    assert.deepEqual(fs.readFileSync(file), original);
+  }
+});
+
+test('UTF-16LE CRLF shortcut install and uninstall restore the original bytes', (t) => {
+  const { readText } = require('../lib/textfile');
+  const d = tmp('hopdeck-profile-'); t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  for (const [i, ending] of ['', '\r\n', '\r\n\r\n'].entries()) {
+    const file = path.join(d, i + '.ps1'), list = [{ file, kind: 'pwsh' }];
+    const original = Buffer.from('\uFEFF# José\r\n# Málaga' + ending, 'utf16le');
+    fs.writeFileSync(file, original);
+    hd.install(false, list, true);
+    const { text, encoding, bom } = readText(file);
+    assert.ok(text.includes(hd.MARK_A));
+    assert.doesNotMatch(text, /(?<!\r)\n/);
+    assert.equal(encoding, 'utf16le');
+    assert.equal(bom, true);
+    hd.install(false, list, true);
+    assert.equal(readText(file).text, text);
+    hd.install(true, list, true);
+    assert.deepEqual(fs.readFileSync(file), original);
+  }
+  const snippet = hd.SNIP.pwsh.replace(/\n/g, '\r\n');
+  assert.equal(hd.stripBlock('# before\r\n' + snippet + '# after\r\n'), '# before\r\n# after\r\n');
+});
+
+test('Windows Terminal prefers stable, Preview, other packages and unpackaged in order', (t) => {
+  const { wtSettingsFile, wtCtrlV } = require('../lib/windows-terminal');
+  const d = tmp('hopdeck-wt-'); t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  const files = ['Microsoft.WindowsTerminal_8wekyb3d8bbwe', 'Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe', 'Microsoft.WindowsTerminalCanary_example']
+    .map((name) => path.join(d, 'Packages', name, 'LocalState', 'settings.json'));
+  files.push(path.join(d, 'Microsoft', 'Windows Terminal', 'settings.json'));
+  for (const file of [...files].reverse()) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '\uFEFF{"actions":[{"keys":"ctrl+v","command":"copy"}]}');
+  }
+  const opts = { env: { LOCALAPPDATA: d }, platform: 'win32' };
+  for (const file of files) {
+    assert.equal(wtSettingsFile(opts), file);
+    assert.equal(wtCtrlV(fs.readFileSync(file, 'utf8')), 'custom');
+    fs.unlinkSync(file);
+  }
+  assert.equal(wtSettingsFile(opts), null);
+});
+
+test('findExecutable skips non-executable POSIX files and prioritizes native WSL paths', () => {
+  const { findExecutable } = require('../lib/executable');
+  const access = (file, mode) => {
+    assert.equal(mode, fs.constants.X_OK);
+    if (file.startsWith('/disabled/')) throw new Error('permission denied');
+  };
+  const opts = { platform: 'linux', env: { PATH: '/mnt/c/bin:/disabled:/usr/bin', WSL_DISTRO_NAME: 'Ubuntu' },
+    stat: () => ({ isFile: () => true }), access };
+  assert.equal(findExecutable('claude', opts), '/usr/bin/claude');
+  opts.env.PATH = '/mnt/c/bin:/disabled';
+  assert.equal(findExecutable('claude', opts), '/mnt/c/bin/claude');
+  opts.env.PATH = '/disabled';
+  assert.equal(findExecutable('claude', opts), null);
+});
+
+test('findExecutable checks all Windows PATH directories for PATHEXT matches before extensionless fallback', () => {
+  const { findExecutable } = require('../lib/executable');
+  const files = new Set([String.raw`C:\first\codex`, String.raw`C:\second\codex.cmd`]);
+  const opts = { platform: 'win32', env: { Path: String.raw`C:\first;C:\second`, Pathext: '.EXE;.CMD' },
+    stat: (file) => ({ isFile: () => files.has(file) }) };
+  assert.equal(findExecutable('codex', opts), String.raw`C:\second\codex.cmd`);
+  files.delete(String.raw`C:\second\codex.cmd`);
+  assert.equal(findExecutable('codex', opts), String.raw`C:\first\codex`);
+});
+
+test('isWSL detects the distro variable and Microsoft kernel release', () => {
+  const { isWSL } = require('../lib/wsl');
+  const opts = { platform: 'linux', env: {}, readFile: (file, encoding) => {
+    assert.equal(file, '/proc/sys/kernel/osrelease'); assert.equal(encoding, 'utf8');
+    return '6.6.87.2-microsoft-standard-WSL2\n';
+  } };
+  assert.equal(isWSL(opts), true);
+  assert.equal(isWSL({ ...opts, readFile: () => '6.8.0-generic' }), false);
+  assert.equal(isWSL({ ...opts, env: { WSL_DISTRO_NAME: 'Debian' }, readFile: () => '' }), true);
+  assert.equal(isWSL({ ...opts, readFile: () => { throw new Error('no procfs'); } }), false);
+  assert.equal(isWSL({ ...opts, platform: 'win32' }), false);
+});
+
+test('copyText sends BOM-prefixed UTF-16LE to clip.exe on WSL', () => {
+  const { copyText } = require('../lib/clipboard');
+  const calls = [], writes = [];
+  const spawn = (...args) => { calls.push(args); return { on() {}, stdin: { on() {}, end: (data) => writes.push(data) } }; };
+  copyText('José 🐸', { platform: 'linux', env: { WSL_DISTRO_NAME: 'Debian' }, spawn, stdout: { write() {} } });
+  assert.deepEqual(calls, [['clip.exe', [], { stdio: ['pipe', 'ignore', 'ignore'] }]]);
+  assert.deepEqual(writes, [Buffer.from('\uFEFFJosé 🐸', 'utf16le')]);
+});
+
+test('Windows drive checks start together and ignore a response after its timeout', async () => {
+  const pending = new Map(), found = [];
+  hd.listDrives((root) => found.push(root), { timeout: 20, access: (root) => new Promise((resolve) => pending.set(root, resolve)) });
+  assert.equal(pending.size, 26);
+  pending.get('C:\\')();
+  await Promise.resolve();
+  assert.deepEqual(found, ['C:\\']);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  pending.get('Z:\\')();
+  await Promise.resolve();
+  assert.deepEqual(found, ['C:\\']);
+});
+
+test('Opening an exported Windows file passes shell metacharacters directly to Explorer', () => {
+  const target = String.raw`C:\Users\R&D\Temp\100% ^ caret\image.png`, calls = [];
+  const spawn = (...args) => { calls.push(args); return { on() {}, unref() {} }; };
+  hd.openExternal(target, { platform: 'win32', env: {}, spawn });
+  assert.deepEqual(calls, [['explorer.exe', [target], { stdio: 'ignore', detached: true, windowsHide: true, shell: false }]]);
 });
