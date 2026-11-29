@@ -33,6 +33,9 @@ const { collectImages, decodePNG, decodeImage, scaleBox, fitSize, halfBlocks } =
 const { parseKeys, KEYMAP, printable, editBuf, normalizeKeys, isCopyKey } = require('../lib/keys');
 const { stripJsonc, wtCtrlV, wtSettingsFile } = require('../lib/windows-terminal');
 
+const profile = require('../lib/profile');
+profile.mark('moduleLoaded');
+
 let VERSION = '0.0.0';
 try { VERSION = require('../package.json').version; } catch { /* sin package.json */ }
 const WIN = process.platform === 'win32';
@@ -69,7 +72,8 @@ function finishScan(projects) {
     p.hidden = CFG.hidden.includes(p.cwd) && !p.isCwd;
     p.isCwd = p.isCwd ? 1 : 0;
   }
-  return sortProjects(projects);
+  sortProjects(projects); profile.scanEnd(projects);
+  return projects;
 }
 
 /** Un chat nuevo ya escribió su historial: se enlaza con su archivo para que la lista lo muestre como la conversación real. */
@@ -111,6 +115,7 @@ function gitBranch(cwd) {
 }
 
 function scan() {
+  profile.mark('scanStart');
   if (provider.isCodex) return finishScan(codexHistory.scanSync());
   beginScan();
   return finishScan(projectDirs().map(buildProject).filter(Boolean));
@@ -118,6 +123,7 @@ function scan() {
 
 /** Igual que scan() pero cede el control al bucle de eventos para poder animar el loader. */
 async function scanAsync(onProgress) {
+  profile.mark('scanStart');
   if (provider.isCodex) return finishScan(await codexHistory.scanProjectsAsync(onProgress));
   const dirs = projectDirs(); const projects = [];
   beginScan();
@@ -158,6 +164,7 @@ const spin = () => SPIN[frameN % SPIN.length];
 /** Recarga la lista sin congelar la pantalla; `after` restaura la selección. */
 async function reloadAsync(after, silent) {
   if (reloading) return;
+  const started = profile.now();
   reloading = true; if (!silent) { S.loading = true; ensureSpin(); if (active) render(); }
   deepPrev = null;
   try { S.projects = await scanAsync(); }
@@ -165,6 +172,7 @@ async function reloadAsync(after, silent) {
   finally { reloading = false; if (!silent) S.loading = false; }
   if (after) after();
   if (active) render();
+  if (profile.enabled) profile.duration('reload', started);
 }
 
 const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
@@ -914,6 +922,7 @@ function bootstrap() {
 // Un terminal virtual (xterm headless + PTY) dibujado dentro del panel derecho.
 function loadDeps() {
   try { return { pty: require('@lydell/node-pty'), Terminal: require('@xterm/headless').Terminal }; } catch { return null; }
+  finally { profile.first('loadDepsDone'); }
 }
 
 /** Límites de un panel lateral al arrastrar su borde con el ratón: del 15 % al 50 % del ancho (y nunca menos de 20 columnas). */
@@ -1543,6 +1552,7 @@ function renderEmbed() {
     cur = `\x1b[${Math.min(th, b.cursorY + 1) + 2};${(SW ? SW + 1 : 0) + 1 + Math.min(rw - 1, b.cursorX)}H\x1b[?25h`;
   }
   process.stdout.write((changes || sx ? '\x1b[?2026h\x1b[?25l' + changes + sx : '\x1b[?25l') + cur + (changes || sx ? '\x1b[?2026l' : ''));
+  if (SW) profile.first('firstListRender');
 }
 
 function scheduleRender() {
@@ -1917,19 +1927,21 @@ function diffRows(rows) {
 
 function render() {
   if (!active) return;
-  if (EMBED) return renderEmbed();
+  if (EMBED) { if (!profile.enabled) return renderEmbed(); const started = profile.now(); renderEmbed(); profile.frame(started); return; }
   const cols = process.stdout.columns || 100, rows = process.stdout.rows || 30;
   const lines = SIDEBAR ? frameTree(cols, rows) : frame(cols, rows);
   const full = [];
   for (let i = 0; i < rows; i++) full.push(lines[i] || ' '.repeat(cols));
   const out = diffRows(full);
   if (out) process.stdout.write(out);
+  if (SIDEBAR ? cols >= 24 && rows >= 8 : cols >= 60 && rows >= 12) profile.first('firstListRender');
 }
 
 // ───────────────────────── terminal ─────────────────────────
 let active = false;
 function enter() {
   if (active) return; active = true; invalidate();
+  profile.first('enter');
   process.stdout.write('\x1b[?1049h\x1b[?25l\x1b[2J' + ((EMBED || SIDEBAR) && E.mouse ? mouseModes(true) : '') + (EMBED && process.env.HOPDECK_SIXEL !== '0' ? '\x1b[c\x1b[16t' : '')); // consulta: ¿admite imágenes (Sixel)? ¿qué tamaño tiene una celda?
   process.stdin.setRawMode(true); process.stdin.resume();
 }
@@ -2083,6 +2095,7 @@ function splash(done, total) {
   art.forEach((_, j) => { out += `\x1b[${top + j};1H${mascotRow(art, j, c)}`; });
   lines.forEach(([st, t], i) => { out += `\x1b[${top + art.length + gap + i};${Math.max(1, Math.floor((c - strW(t)) / 2) + 1)}H${st}${t}${R}`; });
   process.stdout.write(out);
+  profile.first('firstRender');
 }
 
 async function run() {
@@ -2133,7 +2146,7 @@ async function run() {
     if (S.loading || reloading || S.searching || S.query || S.prompt !== null || S.help) return;
     if (SIDEBAR || EMBED) { const e = flatList()[S.c]; reloadAsync(() => { if (!e) return; const i = flatList().findIndex((x) => x.t === e.t && x.p.key === e.p.key && (e.t !== 's' || x.s.id === e.s.id)); if (i >= 0) S.c = i; }, true); }
     else { const cur = view()[S.pi]; reloadAsync(() => { if (!cur) return; const i = view().findIndex((v) => v.p.key === cur.p.key); if (i >= 0) S.pi = i; }, true); }
-  }, 20000);
+  }, profile.reloadMs);
   process.stdin.on('data', (buf) => {
     if (!active) return;
     let s = normalizeKeys(buf.toString('utf8'));
@@ -2162,6 +2175,7 @@ async function run() {
     for (const k of parseKeys(s)) (SIDEBAR || EMBED ? onKeyTree : onKey)(k);
   });
   render();
+  profile.baseline();
 }
 
 function doctor() {
@@ -2351,6 +2365,7 @@ const hasShortcut = (list) => list.some((t) => { try { return fs.readFileSync(t.
 
 /** Espera una tecla; `accept(k)` devuelve el valor a entregar, o undefined para seguir esperando. Ctrl+C sale. */
 function readKey(accept) {
+  profile.first('firstRender');
   return new Promise((resolve) => {
     const wasRaw = process.stdin.isRaw;
     process.stdin.setRawMode(true); process.stdin.resume();
@@ -2508,6 +2523,7 @@ function main() {
 }
 
 if (require.main === module) {
+  if (profile.enabled) profile.start(() => ({ IMG: IMG.size, PREV: PREV.size, GITC: GITC.size, BRANCH: BRANCH.size, STATS: STATS.size }));
   process.on('exit', () => codexHistory.close());
   try { main(); } catch (err) { console.error(err.message); process.exitCode = 1; }
 }

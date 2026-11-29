@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { tmp, makeFixture, makePNG, launchHub } = require('./helpers');
+const { tmp, makeFixture, makePNG, launchHub, cleanHopdeckEnv } = require('./helpers');
 
 let available = true;
 try { require('@lydell/node-pty'); require('@xterm/headless'); } catch { available = false; }
@@ -310,7 +310,7 @@ test('hopdeck uninstall en una terminal: pregunta, Enter cancela sin tocar nada 
   const ptyMod = require('@lydell/node-pty');
   const root = tmp('hopdeck-ui-un-'); const perfil = path.join(root, 'perfil.sh'), cfg = path.join(root, 'cfg.json'), cache = path.join(root, 'cache.json');
   const crear = () => { fs.writeFileSync(perfil, 'export A=1\n# >>> hopdeck >>>\nclaude() { :; }\n# <<< hopdeck <<<\n'); fs.writeFileSync(cfg, '{"pinned":["/x"]}'); fs.writeFileSync(cache, '{"v":2,"files":{}}'); };
-  const env = { ...process.env, HOPDECK_CONFIG: cfg, HOPDECK_CACHE: cache, HOPDECK_PROFILES: perfil, HOPDECK_LANG: 'es', HOPDECK_NOPROMPT: '1', HOPDECK_NO_NPM: '1', COLORTERM: 'truecolor' };
+  const env = { ...cleanHopdeckEnv(), HOPDECK_CONFIG: cfg, HOPDECK_CACHE: cache, HOPDECK_PROFILES: perfil, HOPDECK_LANG: 'es', HOPDECK_NOPROMPT: '1', HOPDECK_NO_NPM: '1', COLORTERM: 'truecolor' };
   const strip = (x) => x.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
   const ejecutar = (respuesta) => new Promise((resolve) => {
     const p = ptyMod.spawn(process.execPath, [path.join(__dirname, '..', 'bin', 'hopdeck.js'), 'uninstall'], { name: 'xterm-256color', cols: 110, rows: 30, cwd: root, env });

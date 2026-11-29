@@ -6,12 +6,18 @@ if (mode === 'mouse') process.stdout.write('\x1b[?1000h\x1b[?1006h'); // Claude 
 process.stdout.write((process.env.FAKE_BANNER ? '\x1b[1m' : '\x1b[1;38;2;217;119;87m') + (process.env.FAKE_BANNER || '» FAKE CLAUDE') + '\x1b[0m' + (process.env.FAKE_BANNER ? '' : ' args=' + process.argv.slice(2).join(' ')) + '\n> '); // con FAKE_BANNER (capturas del README) no se muestran los argumentos
 let buf = '';
 let busyTimer = null;
+let frame = 0;
+const streamTimer = process.env.FAKE_STREAM ? setInterval(() => {
+  const n = frame++;
+  process.stdout.write(`\r\n\x1b[38;2;${n % 256};${n * 17 % 256};${n * 47 % 256}mstream ${n} ${'rendering output '.repeat(1 + n % 11)}\x1b[0m`);
+}, 15) : null;
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (d) => {
   buf += d;
   let i;
   while ((i = buf.search(/[\r\n]/)) >= 0) {
     const line = buf.slice(0, i); buf = buf.slice(i + 1);
+    if (streamTimer && line === 'HOPDECK_TEST_STOP_STREAM') { clearInterval(streamTimer); continue; }
     if (line.trim() === '/exit') process.exit(0);
     if (process.env.FAKE_BUSY && line === 'HOPDECK_TEST_START_BUSY') {
       if (!busyTimer) busyTimer = setInterval(() => process.stdout.write('\r\n✻ Pensando… (esc to interrupt) ' + Date.now() % 1000), 300);

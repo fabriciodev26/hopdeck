@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const cp = require('child_process');
-const { tmp, launchHub, makePNG } = require('./helpers');
+const { tmp, launchHub, makePNG, cleanHopdeckEnv } = require('./helpers');
+for (const key of Object.keys(process.env)) if (/^HOPDECK_/i.test(key)) delete process.env[key];
 const { parseProvider } = require('../lib/provider');
 const { CodexClient, isCodexThread, listProjects, preview, groupThreads, sessionImages, findSessionImage } = require('../lib/codex-history');
 const root = tmp('hopdeck-codex-');
@@ -124,7 +125,7 @@ test('Codex history: initialize, paginate, group by cwd and preview item entries
 
 test('CLI: provider validation and isolated preferences', () => {
   const file = path.join(root, 'codex-config.json');
-  const env = { ...process.env, HOPDECK_CONFIG: file, HOPDECK_NOPROMPT: '1' };
+  const env = { ...cleanHopdeckEnv(), HOPDECK_CONFIG: file, HOPDECK_NOPROMPT: '1' };
   const entry = path.join(__dirname, '..', 'bin', 'hopdeck.js');
   const run = (...args) => cp.spawnSync(process.execPath, [entry, ...args], { encoding: 'utf8', env, windowsHide: true });
   assert.equal(run('--provider', 'bad').status, 2);
@@ -193,7 +194,7 @@ test('PowerShell shortcuts select each provider and forward arguments unchanged'
   const script = path.join(root, 'check-shortcuts.ps1');
   fs.writeFileSync(script, 'function hopdeck { ConvertTo-Json -Compress -InputObject @($args) }\n' + require('../bin/hopdeck').SNIP.pwsh + '\nclaude\ncodex\nclaude --version\ncodex exec "hello world"\n');
   const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') || 'PATH';
-  const output = cp.execFileSync('pwsh', ['-NoProfile', '-File', script], { encoding: 'utf8', env: { ...process.env, HOPDECK_SKIP: '', [pathKey]: bin + path.delimiter + process.env[pathKey] }, windowsHide: true });
+  const output = cp.execFileSync('pwsh', ['-NoProfile', '-File', script], { encoding: 'utf8', env: { ...cleanHopdeckEnv(), HOPDECK_SKIP: '', [pathKey]: bin + path.delimiter + process.env[pathKey] }, windowsHide: true });
   const results = output.trim().split(/\r?\n/).map(JSON.parse);
   assert.deepEqual(results, [['--provider', 'claude'], ['--provider', 'codex'], ['claude', '--version'], ['codex', 'exec', 'hello world']]);
 });
@@ -213,7 +214,7 @@ test('POSIX shortcuts select each provider and preserve arguments in real termin
     const snippet = require('../bin/hopdeck').SNIP[name === 'fish' ? 'fish' : 'posix'];
     fs.writeFileSync(script, snippet + '\nclaude\ncodex\nclaude --version\ncodex exec "hello world"\n');
     const args = name === 'bash' ? ['--noprofile', '--norc', script] : name === 'zsh' ? ['-f', script] : ['--no-config', script];
-    const p = pty.spawn(findExecutable(name), args, { cols: 160, rows: 24, cwd: root, env: { ...process.env, HOPDECK_SKIP: '', PATH: bin + path.delimiter + process.env.PATH } });
+    const p = pty.spawn(findExecutable(name), args, { cols: 160, rows: 24, cwd: root, env: { ...cleanHopdeckEnv(), HOPDECK_SKIP: '', PATH: bin + path.delimiter + process.env.PATH } });
     let output = '', timer;
     p.onData((data) => { output += data; });
     try {

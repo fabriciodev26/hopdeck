@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { strip, tmp, makeFixture, makePNG } = require('./helpers');
+const { strip, tmp, makeFixture, makePNG, cleanHopdeckEnv } = require('./helpers');
 
 // El entorno debe quedar fijado ANTES de cargar el módulo.
 const root = tmp('hopdeck-unit-');
@@ -26,6 +26,7 @@ const fx = makeFixture(root, [
   ] },
   { name: 'gamma', sessions: Array.from({ length: 12 }, (_, i) => ({ id: 'g' + i, first: 'msg ' + i, ai: 'Caso ' + i, ageH: 10 + i })) },
 ]);
+for (const key of Object.keys(process.env)) if (/^HOPDECK_/i.test(key)) delete process.env[key];
 process.env.CLAUDE_CONFIG_DIR = fx.cfg;
 process.env.HOPDECK_CONFIG = path.join(root, 'cfg.json');
 process.env.HOPDECK_CACHE = path.join(root, 'cache.json');
@@ -858,7 +859,7 @@ const cli = () => {
   const cp = require('child_process'); const d = tmp('hopdeck-cli-');
   const perfil = path.join(d, 'perfil.sh'), cfg = path.join(d, 'cfg.json'), cache = path.join(d, 'cache.json');
   fs.writeFileSync(perfil, 'export A=1\n'); fs.writeFileSync(cfg, '{"pinned":["/x"]}'); fs.writeFileSync(cache, '{"v":2,"files":{}}');
-  const env = { ...process.env, HOPDECK_CONFIG: cfg, HOPDECK_CACHE: cache, HOPDECK_PROFILES: perfil, HOPDECK_LANG: 'es', HOPDECK_NOPROMPT: '1', HOPDECK_NO_NPM: '1', NO_COLOR: '1' };
+  const env = { ...cleanHopdeckEnv(), HOPDECK_CONFIG: cfg, HOPDECK_CACHE: cache, HOPDECK_PROFILES: perfil, HOPDECK_LANG: 'es', HOPDECK_NOPROMPT: '1', HOPDECK_NO_NPM: '1', NO_COLOR: '1' };
   const run = (...args) => cp.spawnSync(process.execPath, [path.join(__dirname, '..', 'bin', 'hopdeck.js'), ...args], { env, encoding: 'utf8', timeout: 30000 });
   return { d, perfil, cfg, cache, env, run, conBloque: () => fs.readFileSync(perfil, 'utf8').includes(hd.MARK_A) };
 };

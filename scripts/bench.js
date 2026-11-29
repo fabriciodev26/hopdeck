@@ -1,0 +1,255 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { setTimeout: sleep } = require('node:timers/promises');
+const { tmp, makeFixture, makePNG, launchHub } = require('../test/helpers');
+const { decodeImage, scaleBox } = require('../lib/images');
+const { encodeSixel } = require('../lib/sixel');
+
+const rubric = {
+  a: ['Cold start to list', 'ms', 1500, 4000, 8000, 15],
+  b: ['Warm start to list', 'ms', 300, 800, 2000, 15],
+  c: ['Reload event-loop p99', 'ms', 30, 100, 300, 10],
+  d: ['Idle CPU (higher of both)', '%', 0.5, 2, 5, 15],
+  e: ['Streaming renderEmbed p95', 'ms', 4, 12, 30, 15],
+  f: ['Streaming key latency p95', 'ms', 16, 50, 120, 10],
+  g: ['Memory RSS growth', 'MB', 50, 200, 500, 10],
+  h: ['4K decode (slower format)', 'ms', 50, 250, 1000, 10],
+};
+
+function options(args) {
+  const opt = { quick: false, only: Object.keys(rubric), out: 'bench-results.json' };
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === '--quick') { opt.quick = true; continue; }
+    if (!['--sessions', '--only', '--out'].includes(flag) || !args[i + 1] || args[i + 1].startsWith('--')) {
+      throw new Error('Usage: node scripts/bench.js [--quick] [--sessions N] [--only a,b,...] [--out file.json]');
+    }
+    const value = args[++i];
+    if (flag === '--sessions') opt.sessions = Number(value);
+    if (flag === '--only') opt.only = [...new Set(value.split(','))];
+    if (flag === '--out') opt.out = value;
+  }
+  opt.sessions ??= opt.quick ? 1000 : 5000;
+  assert(Number.isSafeInteger(opt.sessions) && opt.sessions > 0, '--sessions must be a positive integer');
+  assert(opt.only.every((key) => Object.hasOwn(rubric, key)), '--only takes scenario letters a through h');
+  return opt;
+}
+
+const fmt = (n) => n.toFixed(2);
+const pct = (values, p) => [...values].sort((a, b) => a - b)[Math.ceil(values.length * p) - 1];
+const cpuPercent = (windows) => windows.reduce((n, s) => n + s.cpu.user + s.cpu.system, 0) /
+  windows.reduce((n, s) => n + s.wallMs, 0) / 10;
+const score = (value, a, c, e) => Math.max(0, Math.min(10, value <= c ? 10 - 4 * (value - a) / (c - a) : 6 - 4 * Math.min(1, (value - c) / (e - c))));
+
+function screen(h, pattern, input) {
+  return new Promise((resolve, reject) => {
+    const check = () => {
+      if (!pattern.test(h.screen())) return;
+      clearTimeout(timer); event.dispose(); resolve(performance.now());
+    };
+    const event = h.term.onWriteParsed(check);
+    const timer = setTimeout(() => {
+      event.dispose(); reject(new Error(`Timed out waiting for ${pattern}\n${h.screen()}`));
+    }, 20000);
+    if (input) h.write(input);
+    check();
+  });
+}
+
+const readProfile = (file) => fs.readFileSync(file, 'utf8').split('\n').slice(0, -1).map((line) => JSON.parse(line));
+const periodic = (rows, ev = 'sample') => rows.filter((row) => row.ev === ev && row.reason === 'interval');
+
+async function until(read, label, timeout = 20000) {
+  const end = performance.now() + timeout;
+  for (;;) {
+    const value = read();
+    if (value) return value;
+    if (performance.now() >= end) throw new Error(`Timed out waiting for ${label}`);
+    await sleep(25);
+  }
+}
+
+async function hub(root, name, fixture, task, { stream = false, reload, cache, empty = false } = {}) {
+  const dir = path.join(root, name);
+  fs.mkdirSync(dir);
+  const file = path.join(dir, 'profile.jsonl');
+  const env = { HOPDECK_PROVIDER: 'claude', HOPDECK_PROFILE: file, HOPDECK_RELOAD_MS: reload,
+    HOPDECK_CACHE: cache || path.join(dir, 'cache.json'), HOPDECK_SIXEL: '0',
+    FAKE_STREAM: stream ? '1' : '', FAKE_MODE: '', FAKE_BANNER: '', FAKE_PRINT: '', FAKE_NOISE: '', FAKE_BUSY: '' };
+  if (!reload) delete env.HOPDECK_RELOAD_MS;
+  const started = performance.now();
+  const h = launchHub({ root: dir, fx: fixture, home: dir, cwd: empty ? dir : Object.values(fixture.cwds)[0], env, cols: 140 });
+  assert(h, 'The PTY and xterm dependencies are required');
+  const read = () => readProfile(file);
+  try {
+    const visible = await screen(h, empty ? /1 proyecto · 0 chats/ : /Bench session 000000/);
+    const result = await task(h, read, visible - started);
+    await screen(h, /\[q\] salir/, '\x1bOP');
+    h.write('q');
+    await until(() => h.exited, 'Hopdeck to exit');
+    return { result, log: read() };
+  } finally {
+    if (!h.exited) await h.close();
+    h.term.dispose();
+  }
+}
+
+function fixtureSession(i, image, short = false) {
+  const id = String(i).padStart(6, '0');
+  const paragraph = (short ? 'Preview marker ' + id + '. ' : '') + 'Reviewed the configuration, traced the call chain, and verified the output against the original example. ';
+  const size = short ? 2000 : 2000 + (i * 7919) % 37500;
+  return { id: 'bench-' + id, first: 'Preview marker ' + id + ': summarize the latest changes.',
+    ai: 'Bench session ' + id, assistant: paragraph.repeat(Math.ceil(size / paragraph.length)).slice(0, size),
+    ageH: 1 + i / 3600, image };
+}
+
+const openChat = (h, stream = false) => screen(h, stream ? /stream \d+ rendering output/ : /FAKE CLAUDE/, 'n');
+const sampleAt = (read, count) => until(() => periodic(read())[count - 1], `profile window ${count}`, count * 10000 + 5000);
+
+async function run(opt, root) {
+  const results = {};
+  const selected = (id) => opt.only.includes(id);
+  const add = (id, value, detail, data) => {
+    assert(Number.isFinite(value), `Scenario ${id} did not produce a finite measurement`);
+    const [metric, unit, a, c, e, weight] = rubric[id];
+    results[id] = { metric, unit, value, score: score(value, a, c, e), weight, detail, ...data };
+  };
+  if (['a', 'b', 'c'].some(selected)) {
+    const projects = Array.from({ length: Math.min(100, opt.sessions) }, (_, i) => ({ name: 'bench-project-' + i, sessions: [] }));
+    for (let i = 0; i < opt.sessions; i++) projects[i % projects.length].sessions.push(fixtureSession(i));
+    const fx = makeFixture(path.join(root, 'history'), projects), cache = path.join(root, 'shared-cache.json');
+    const start = async (id, name) => {
+      const { result: wallMs, log } = await hub(root, name, fx, (_h, _read, wall) => wall, { cache });
+      const { t: firstListMs } = log.find((row) => row.ev === 'firstListRender');
+      const scan = log.find((row) => row.ev === 'scanEnd');
+      assert.equal(scan.sessions, opt.sessions);
+      if (selected(id)) add(id, firstListMs, `Driver ${fmt(wallMs)} ms`, { wallMs, scan, cacheSave: log.filter((row) => row.ev === 'cacheSave') });
+    };
+    if (selected('a') || selected('b')) await start('a', 'cold');
+    if (selected('b')) await start('b', 'warm');
+    if (selected('c')) {
+      const { result: window, log } = await hub(root, 'reload', fx, (_h, read) => sampleAt(read, 1), { cache, reload: 2000 });
+      const startTime = log.find((row) => row.ev === 'sample' && row.reason === 'baseline').t;
+      const durations = log.filter((row) => row.ev === 'reload' && row.t >= startTime && row.t <= window.t).map((row) => row.ms);
+      assert(durations.length > 0, 'No reload completed in the measurement window');
+      const p50 = pct(durations, 0.5), max = Math.max(...durations);
+      add('c', window.eventLoop.p99, `Reload p50/max ${fmt(p50)}/${fmt(max)} ms, loop max ${fmt(window.eventLoop.max)} ms`,
+        { durations, p50, max, eventLoop: window.eventLoop });
+    }
+  }
+
+  const emptyFx = { cfg: path.join(root, 'empty-claude') };
+  fs.mkdirSync(emptyFx.cfg);
+  if (selected('d')) {
+    const measure = async (chat) => {
+      const count = opt.quick ? 1 : 2;
+      const { log } = await hub(root, chat ? 'idle-chat' : 'idle-list', emptyFx, async (h, read) => {
+        if (chat) await openChat(h);
+        await sampleAt(read, count + 1);
+      }, { empty: true });
+      return cpuPercent(periodic(log).slice(1, count + 1));
+    };
+    const noChat = await measure(false), oneChat = await measure(true);
+    add('d', Math.max(noChat, oneChat), `List ${fmt(noChat)}%, chat ${fmt(oneChat)}%`, { noChat, oneChat, windowSeconds: opt.quick ? 10 : 20 });
+  }
+  if (selected('e')) {
+    const { log } = await hub(root, 'stream', emptyFx, async (h, read) => {
+      await openChat(h, true);
+      await sampleAt(read, 1);
+      h.write('HOPDECK_TEST_STOP_STREAM\r');
+    }, { empty: true, stream: true });
+    const render = periodic(log, 'renderEmbed')[0], cpu = cpuPercent(periodic(log).slice(0, 1));
+    add('e', render.p95, `p50/max ${fmt(render.p50)}/${fmt(render.max)} ms, ${render.count} frames, CPU ${fmt(cpu)}%`, { render, cpu });
+  }
+  if (selected('f')) {
+    const { result: samples } = await hub(root, 'keys', emptyFx, async (h) => {
+      await openChat(h, true);
+      const samples = [];
+      for (let i = 0; i < 20; i++) {
+        const t = performance.now();
+        samples.push(await screen(h, new RegExp(`eco: k${i}(?!\\d)`), `k${i}\r`) - t);
+      }
+      h.write('HOPDECK_TEST_STOP_STREAM\r');
+      return samples;
+    }, { empty: true, stream: true });
+    const p50 = pct(samples, 0.5);
+    add('f', pct(samples, 0.95), `p50 ${fmt(p50)} ms, ${samples.length} samples`, { samples, p50 });
+  }
+  if (selected('g')) {
+    const previews = 200, galleries = 20;
+    const sessions = Array.from({ length: previews }, (_, i) => {
+      const image = i % (previews / galleries) === 0 ? makePNG(1920, 1080, (x, y) => pixels(x, y, i)).toString('base64') : undefined;
+      return fixtureSession(i, image, true);
+    });
+    const fx = makeFixture(path.join(root, 'memory-history'), [{ name: 'memory-project', sessions }]);
+    const { log } = await hub(root, 'memory', fx, async (h) => {
+      for (let i = 0; i < previews; i++) {
+        const marker = new RegExp('Preview marker ' + String(i).padStart(6, '0'));
+        await screen(h, marker, i === 0 ? 'jj' : i === 8 ? 'j\r' : 'j'); // amplía «mostrar más»
+        if (sessions[i].image) {
+          await screen(h, /1920×1080/, 'i');
+          await screen(h, marker, 'i');
+        }
+      }
+    });
+    const baseline = log.find((row) => row.ev === 'sample' && row.reason === 'baseline'), end = log.findLast((row) => row.ev === 'sample');
+    assert.equal(end.maps.IMG, galleries);
+    assert.equal(end.maps.PREV, previews);
+    const mb = (end.rss - baseline.rss) / 1e6;
+    add('g', mb, Object.entries(end.maps).map(([name, size]) => `${name} ${size}`).join(', '),
+      { previews, galleries, rssBefore: baseline.rss, rssAfter: end.rss, mapsBefore: baseline.maps, mapsAfter: end.maps });
+  }
+  if (selected('h')) {
+    const w = 3840, h = 2160;
+    const png = makePNG(w, h, pixels), rgba = Buffer.alloc(w * h * 4);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const [r, g, b] = pixels(x, y);
+      const offset = (y * w + x) * 4;
+      rgba[offset] = r; rgba[offset + 1] = g; rgba[offset + 2] = b; rgba[offset + 3] = 255;
+    }
+    const jpeg = require('jpeg-js').encode({ data: rgba, width: w, height: h }, 85).data;
+    const time = (data) => {
+      const img = { data: data.toString('base64') }, t = performance.now();
+      const decoded = decodeImage(img);
+      assert(decoded, 'Could not decode the generated image');
+      assert.equal(decoded.w, w); assert.equal(decoded.h, h);
+      const decodeMs = performance.now() - t, tw = 320, th = 180;
+      const rgb = scaleBox(decoded.rgba, w, h, tw, th), scaleMs = performance.now() - t - decodeMs;
+      encodeSixel(rgb, tw, th);
+      const totalMs = performance.now() - t;
+      return { decodeMs, scaleMs, sixelMs: totalMs - decodeMs - scaleMs, totalMs };
+    };
+    const pngTime = time(png), jpegTime = time(jpeg);
+    add('h', Math.max(pngTime.decodeMs, jpegTime.decodeMs),
+      `PNG/JPEG decode ${fmt(pngTime.decodeMs)}/${fmt(jpegTime.decodeMs)} ms, full pipeline ${fmt(pngTime.totalMs)}/${fmt(jpegTime.totalMs)} ms`,
+      { png: pngTime, jpeg: jpegTime });
+  }
+  return results;
+}
+
+function pixels(x, y, seed = 0) {
+  return [(x + seed) & 255, (y * 3 + seed * 7) & 255, ((x >> 3) ^ (y >> 2) ^ seed) & 255, 255];
+}
+
+async function main() {
+  const opt = options(process.argv.slice(2)), root = tmp('hopdeck-bench-');
+  try {
+    const results = await run(opt, root), rows = Object.values(results);
+    const totalWeight = rows.reduce((n, row) => n + row.weight, 0);
+    const totalScore = rows.reduce((n, row) => n + row.score * row.weight, 0) / totalWeight;
+    const report = { platform: process.platform, arch: process.arch, node: process.version, quick: opt.quick, sessions: opt.sessions,
+      score: totalScore, totalWeight, results };
+    fs.writeFileSync(opt.out, JSON.stringify(report, null, 2) + '\n');
+    console.log('| Scenario | Metric | Result | Score / 10 | Details |\n| --- | --- | ---: | ---: | --- |');
+    for (const [id, row] of Object.entries(results)) console.log(`| ${id} | ${row.metric} | ${fmt(row.value)} ${row.unit} | ${fmt(row.score)} | ${row.detail} |`);
+    console.log(`| | **Weighted score** | | **${fmt(totalScore)}** | ${totalWeight} total weight |`);
+    console.log(`\nJSON written to ${opt.out}`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}
+
+main().catch((error) => { console.error(error); process.exitCode = 1; });
