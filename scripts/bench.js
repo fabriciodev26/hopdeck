@@ -96,6 +96,7 @@ async function hub(opt, root, name, fixture, task, { stream = false, reload, cac
     HOPDECK_CACHE: cache || path.join(dir, 'cache.json'), HOPDECK_SIXEL: '0',
     FAKE_STREAM: stream ? '1' : '', FAKE_MODE: '', FAKE_BANNER: '', FAKE_PRINT: '', FAKE_NOISE: '', FAKE_BUSY: '' };
   if (!reload) delete env.HOPDECK_RELOAD_MS;
+  if (process.env.HOPDECK_SCAN_CONCURRENCY) env.HOPDECK_SCAN_CONCURRENCY = process.env.HOPDECK_SCAN_CONCURRENCY;
   const started = performance.now();
   const h = launchHub({ root: dir, fx: fixture, home: dir, cwd: empty ? dir : Object.values(fixture.cwds)[0], env, cols: opt.cols, rows: opt.rows });
   assert(h, 'The PTY and xterm dependencies are required');

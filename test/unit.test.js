@@ -1636,3 +1636,160 @@ test('crash shutdown restores first, tolerates failures, and runs once', () => {
   shutdown(0);
   assert.deepEqual(steps, ['restore', 'clean', 'close', crash.stack, 1]);
 });
+
+test('Claude async scan and cache-first grouping match synchronous history', async (t) => {
+  const hist = require('../lib/history');
+  const dir = path.join(fx.cfg, 'projects', '-fallback-cwd');
+  fs.mkdirSync(dir);
+  const add = (id, message, at, uuid) => {
+    const file = path.join(dir, id + '.jsonl');
+    fs.writeFileSync(file, linea({ ...usuario(message), cwd: undefined, uuid, timestamp: at }));
+    fs.utimesSync(file, new Date(at), new Date(at));
+  };
+  add('part-1', 'continuación', '2025-01-01T00:00:00Z', 'shared-root');
+  add('part-2', 'continuación', '2025-01-02T00:00:00Z', 'shared-root');
+  add('duplicate', 'continuación', '2025-01-02T00:00:00Z');
+  fs.writeFileSync(path.join(dir, 'empty.jsonl'), '');
+  const blocked = path.join(dir, 'unreadable.jsonl');
+  fs.writeFileSync(blocked, linea(usuario('hidden')));
+  const open = fs.openSync, openAsync = fs.promises.open;
+  const deny = (file) => { if (file === blocked) throw Object.assign(new Error('Permission denied'), { code: 'EACCES' }); };
+  t.mock.method(fs, 'openSync', (file, ...args) => { deny(file); return open(file, ...args); });
+  const io = { ...fs.promises, async open(file, ...args) { deny(file); return openAsync(file, ...args); } };
+  try {
+    const sync = hist.projectDirs().map(hist.buildProject).filter(Boolean).sort((a, b) => b.mtime - a.mtime);
+    const index = hist.cacheLoad().files;
+    for (const file of Object.keys(index)) if (path.dirname(file) === dir) delete index[file];
+    const asyncScan = await hist.createProjectScanner({ io }).scanProjectsAsync({ concurrency: 3 });
+    assert.deepEqual(asyncScan, sync);
+    assert.deepEqual(hist.projectsFromCache(), sync);
+    const folded = asyncScan.find((p) => p.key === '-fallback-cwd');
+    assert.equal(folded.cwd, '/fallback/cwd');
+    assert.deepEqual(folded.sessions.find((s) => s.id === 'part-2').prior, ['part-1']);
+    assert.ok(folded.sessions.every((s) => s.dup));
+    assert.equal(index[path.join(dir, 'empty.jsonl')].d, null);
+    assert.equal(index[blocked].d, null);
+    const historyOnly = (projects) => projects.filter((p) => p.key !== '__cwd');
+    assert.deepEqual(historyOnly(await hd.scanAsync()), historyOnly(hd.scan()));
+  } finally { fs.rmSync(dir, { recursive: true }); }
+});
+
+test('Claude incremental scan polls hot files, directory changes and a full cold rotation', async () => {
+  const hist = require('../lib/history');
+  const dir = tmp('hopdeck-incremental-'), time = Date.now();
+  const fixture = (spec) => makeFixture(dir, spec);
+  const { cfg } = fixture([
+    { name: 'alpha', sessions: [{ id: 'hot', first: 'Hot' }, ...['c1', 'c2', 'c3'].map((id) => ({ id, first: id, ageH: 100 }))] },
+    { name: 'beta', sessions: [{ id: 'gone', first: 'Gone' }] },
+  ]);
+  const projects = path.join(cfg, 'projects'), alpha = path.join(projects, 'alpha');
+  const listed = [], stats = [];
+  const io = {
+    ...fs.promises,
+    readdir(file, options) { listed.push(file); return fs.promises.readdir(file, options); },
+    stat(file) { stats.push(file); return fs.promises.stat(file); },
+  };
+  let now = time, watches = 0;
+  const scanner = hist.createProjectScanner({ root: projects, io, platform: 'linux', wsl: false,
+    watch() { watches++; throw new Error('watch unavailable'); }, now: () => now, reloadMs: 100, sweepMs: 300 });
+  scanner.watchProjects(() => assert.fail('polling fallback has no watcher'));
+  assert.equal(watches, 1);
+  const scan = async () => { now += 100; return (await scanner.scanProjectsAsync()).flatMap((p) => p.sessions); };
+  const title = (file, text) => fs.appendFileSync(path.join(alpha, file + '.jsonl'), linea({ type: 'custom-title', customTitle: text }));
+  await scan();
+  listed.length = stats.length = 0;
+  title('hot', 'Hot appended'); title('c3', 'Cold appended');
+  const first = await scan();
+  assert.equal(first.find((s) => s.id === 'hot').title, 'Hot appended');
+  assert.equal(first.find((s) => s.id === 'c3').title, 'c3');
+  assert.deepEqual(listed, [projects]);
+  assert.deepEqual(stats.filter((f) => /c[123]\.jsonl$/.test(f)).map((f) => path.basename(f)), ['c1.jsonl']);
+  assert.equal((await scan()).find((s) => s.id === 'c3').title, 'c3');
+  assert.equal((await scan()).find((s) => s.id === 'c3').title, 'Cold appended');
+  fixture([{ name: 'alpha', sessions: [{ id: 'new', first: 'Added' }] }]);
+  fs.utimesSync(alpha, new Date(now + 1000), new Date(now + 1000));
+  assert.ok((await scan()).some((s) => s.id === 'new'));
+  fs.unlinkSync(path.join(alpha, 'new.jsonl'));
+  fs.utimesSync(alpha, new Date(now + 2000), new Date(now + 2000));
+  assert.ok(!(await scan()).some((s) => s.id === 'new'));
+  fixture([{ name: 'gamma', sessions: [{ id: 'new-project', first: 'Added project' }] }]);
+  assert.ok((await scan()).some((s) => s.id === 'new-project'));
+  fs.rmSync(path.join(projects, 'beta'), { recursive: true });
+  assert.ok(!(await scan()).some((s) => s.id === 'gone'));
+  scanner.closeWatcher();
+});
+
+test('Claude cache saves first full scan, throttles periodic writes, and flushes on demand', async () => {
+  // Fresh module and cache clock, so prior sync fixture calls cannot affect this test.
+  const mod = require.resolve('../lib/history');
+  const previous = require.cache[mod], oldCache = process.env.HOPDECK_CACHE;
+  const dir = tmp('hopdeck-save-'), file = path.join(dir, 'cache.json');
+  const { cfg } = makeFixture(dir, [{ name: 'alpha', sessions: [{ id: 'test', first: 'Original' }] }]);
+  const root = path.join(cfg, 'projects'), session = path.join(root, 'alpha', 'test.jsonl');
+  process.env.HOPDECK_CACHE = file; delete require.cache[mod];
+  const hist = require(mod);
+  require.cache[mod] = previous; process.env.HOPDECK_CACHE = oldCache;
+  let time = Date.now();
+  const scanner = hist.createProjectScanner({ root, now: () => time });
+  const scan = () => scanner.scanProjectsAsync();
+  const onDisk = () => JSON.parse(fs.readFileSync(file)).files[session].d.title;
+  const append = (customTitle) => fs.appendFileSync(session, linea({ type: 'custom-title', customTitle }));
+  await scan();
+  assert.equal(onDisk(), 'Original');
+  time += 59999; append('Changed');
+  assert.equal((await scan())[0].sessions[0].title, 'Changed');
+  assert.equal(onDisk(), 'Original');
+  time++; await scan();
+  assert.equal(onDisk(), 'Changed');
+  append('Shutdown'); await scan();
+  assert.equal(onDisk(), 'Changed');
+  hist.cacheSave();
+  assert.equal(onDisk(), 'Shutdown');
+});
+
+test('config memo reads each path once and retains bytes for corrupt-file recovery', () => {
+  const { memoizeConfig } = require('../lib/config');
+  const reads = [], bytes = Buffer.from('{');
+  const read = memoizeConfig((file, corrupt) => {
+    reads.push(file);
+    if (file === 'bad') { corrupt(bytes); return { status: 'corrupt' }; }
+    return { status: 'ok', value: { theme: 'dark', defaultProvider: 'claude' } };
+  });
+  assert.equal(read('good').value.defaultProvider, 'claude');
+  assert.equal(read('good').value.theme, 'dark');
+  const settings = {}; assert.equal(hd.loadCfg('good', settings, read), true);
+  assert.equal(settings.theme, 'dark');
+  assert.equal(read('bad').status, 'corrupt');
+  assert.equal(read('bad', (raw) => assert.equal(raw, bytes)).status, 'corrupt');
+  assert.deepEqual(reads, ['good', 'bad']);
+});
+
+test('Claude watcher debounces changes, prioritizes a dirty cold file, and closes on error', async () => {
+  const { EventEmitter } = require('events');
+  const hist = require('../lib/history');
+  const dir = tmp('hopdeck-watch-'), { cfg } = makeFixture(dir, [{
+    name: 'alpha', sessions: ['c1', 'c2', 'c3'].map((id) => ({ id, first: id, ageH: 100 })),
+  }]);
+  const root = path.join(cfg, 'projects');
+  const watcher = new EventEmitter();
+  let notify, closed = 0, count = 0;
+  watcher.close = () => { closed++; };
+  const scanner = hist.createProjectScanner({ root, platform: 'linux', wsl: false,
+    watch(target, options, onEvent) { assert.equal(target, root); assert.equal(options.recursive, true); notify = onEvent; return watcher; } });
+  await scanner.scanProjectsAsync();
+  let timer;
+  const changed = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('watcher timeout')), 2000);
+    scanner.watchProjects(() => { count++; resolve(); });
+  });
+  const cold = path.join('alpha', 'c3.jsonl');
+  fs.appendFileSync(path.join(root, cold), linea({ type: 'custom-title', customTitle: 'Watch change' }));
+  notify('change', cold); notify('change', cold);
+  try { await changed; } finally { clearTimeout(timer); }
+  assert.equal(count, 1);
+  const fresh = await scanner.scanProjectsAsync();
+  assert.equal(fresh[0].sessions.find((s) => s.id === 'c3').title, 'Watch change');
+  watcher.emit('error', new Error('watch lost'));
+  scanner.closeWatcher();
+  assert.equal(closed, 1);
+});

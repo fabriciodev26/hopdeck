@@ -14,7 +14,8 @@ const { StringDecoder } = require('string_decoder');
 let provider;
 try { provider = require('../lib/provider'); }
 catch (err) { if (require.main !== module) throw err; console.error(err.message); process.exit(2); }
-const codexHistory = require('../lib/codex-history');
+const codexHistory = () => require('../lib/codex-history');
+const closeCodexHistory = () => { if (provider.isCodex) codexHistory().close(); };
 const providerSetup = require('../lib/provider-setup');
 
 const { LANG, T } = require('../lib/i18n');
@@ -36,6 +37,7 @@ const { stripJsonc, wtCtrlV, wtSettingsFile } = require('../lib/windows-terminal
 
 const { cmdLine } = require('../lib/winshell');
 const { writeJsonAtomic, readJsonSafe, backupCorrupt } = require('../lib/atomic');
+const { readConfig } = require('../lib/config');
 const { readText, writeText } = require('../lib/textfile');
 const { isWSL } = require('../lib/wsl');
 const { copyText } = require('../lib/clipboard');
@@ -44,6 +46,8 @@ const { escapeTmux, parseTmuxVersion, canUseTmux, tmuxMode, tmuxSession } = requ
 
 const profile = require('../lib/profile');
 profile.mark('moduleLoaded');
+const historyScanner = hist.createProjectScanner({ reloadMs: profile.reloadMs });
+const historyAbort = new AbortController();
 
 let VERSION = '0.0.0';
 try { VERSION = require('../package.json').version; } catch { /* sin package.json */ }
@@ -51,13 +55,13 @@ const WIN = process.platform === 'win32';
 // Preferencias propias: proyectos fijados/ocultos, ancho del panel, ratón.
 const CFG_FILE = process.env.HOPDECK_CONFIG || provider.configFile;
 const CFG = { pinned: [], hidden: [], archived: [], sidebar: 0, mouse: true, notify: true, last: null };
-function loadCfg(file, defaults) {
+function loadCfg(file, defaults, read = readJsonSafe) {
   let backedUp = false;
-  const { value, status } = readJsonSafe(file, (raw) => { try { backupCorrupt(file, raw); backedUp = true; } catch { /* solo lectura */ } });
+  const { value, status } = read(file, (raw) => { try { backupCorrupt(file, raw); backedUp = true; } catch { /* solo lectura */ } });
   if (status === 'ok') Object.assign(defaults, value);
   return status !== 'corrupt' || backedUp;
 }
-const canSaveCfg = loadCfg(CFG_FILE, CFG);
+const canSaveCfg = loadCfg(CFG_FILE, CFG, readConfig);
 const archived = new Set(CFG.archived);
 function toggleArchive(id) {
   const i = CFG.archived.indexOf(id);
@@ -81,7 +85,6 @@ function realFolder(dir) { try { return fs.realpathSync.native(dir); } catch { r
 const sameFolder = (a, b) => samePath(realFolder(a), realFolder(b));
 
 function finishScan(projects) {
-  if (!provider.isCodex) endScan();
   if (provider.isCodex) for (const p of projects) for (const s of p.sessions) s.title = CFG.titles?.[s.id] || s.title;
   const cur = realFolder(process.cwd()), paths = new Map();
   const real = (d) => { if (!paths.has(d)) paths.set(d, realFolder(d)); return paths.get(d); };
@@ -145,22 +148,18 @@ function gitBranch(cwd) {
 
 function scan() {
   profile.mark('scanStart');
-  if (provider.isCodex) return finishScan(codexHistory.scanSync());
+  if (provider.isCodex) return finishScan(codexHistory().scanSync());
   beginScan();
-  return finishScan(projectDirs().map(buildProject).filter(Boolean));
+  const projects = projectDirs().map(buildProject).filter(Boolean);
+  endScan();
+  return finishScan(projects);
 }
 
 /** Igual que scan() pero cede el control al bucle de eventos para poder animar el loader. */
-async function scanAsync(onProgress) {
+async function scanAsync(onProgress, full = false) {
   profile.mark('scanStart');
-  if (provider.isCodex) return finishScan(await codexHistory.scanProjectsAsync(onProgress));
-  const dirs = projectDirs(); const projects = [];
-  beginScan();
-  for (let i = 0; i < dirs.length; i++) {
-    const p = buildProject(dirs[i]); if (p) projects.push(p);
-    if (i % 3 === 2) { if (onProgress) onProgress(i + 1, dirs.length); await new Promise((r) => setImmediate(r)); }
-  }
-  return finishScan(projects);
+  if (provider.isCodex) return finishScan(await codexHistory().scanProjectsAsync(onProgress));
+  return finishScan(await historyScanner.scanProjectsAsync({ onProgress, full, signal: historyAbort.signal }));
 }
 
 function ago(ms) {
@@ -194,9 +193,9 @@ const SIDEBAR = process.argv.includes('--sidebar');
 let EMBED = false; // vista dividida con terminal embebido (Windows / sin tmux)
 const E = { sessions: new Map(), shown: null, focus: 'left', pend: null, deps: null, mouse: CFG.mouse !== false, hideSide: false, git: !!CFG.git, note: null, sel: null, gallery: null, hover: null, sixelDetected: false, cell: { w: 10, h: 20 }, sixelKey: null, sixelAt: 0, sixelStale: false, sixelRetry: null };
 const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-let spinT = null, frameN = 0, reloading = false, spinVisible = false;
+let spinT = null, frameN = 0, reloading = false, scanLoading = false, cachePaint = false, spinVisible = false;
 function needsSpin() {
-  if (S.loading || (E.gallery && (E.gallery.loading || E.gallery.pending)) || E.hover?.g.pending || E.sessions.get(E.shown)?.ready === false) return true;
+  if (scanLoading || S.loading || (E.gallery && (E.gallery.loading || E.gallery.pending)) || E.hover?.g.pending || E.sessions.get(E.shown)?.ready === false) return true;
   for (const x of E.sessions.values()) if (x.working) return true;
   return false;
 }
@@ -208,18 +207,22 @@ function spinTick(drawing = active, visible = !EMBED || spinVisible) {
 function ensureSpin() { if (!spinT) spinT = setInterval(spinTick, 90); }
 const spin = () => SPIN[frameN % SPIN.length];
 
-/** Recarga la lista sin congelar la pantalla; `after` restaura la selección. */
-async function reloadAsync(after, silent) {
+/** Recarga la lista conservando la selección; `after` aplica cambios del llamador. */
+async function reloadAsync(after, silent, { incremental = false, startup = false } = {}) {
   if (reloading) return;
   const started = profile.now();
-  reloading = true; if (!silent) { S.loading = true; ensureSpin(); if (active) render(); }
+  reloading = true; if (!silent && !scanLoading) { scanLoading = true; ensureSpin(); if (active) render(); }
   deepPrev = null;
-  try { replaceProjects(await scanAsync()); }
+  try {
+    const projects = await scanAsync(undefined, !incremental);
+    const restore = selectionRestore();
+    replaceProjects(projects); restore();
+  }
   catch (err) { S.flash = String(err.message).split('\n')[0]; }
-  finally { reloading = false; if (!silent) S.loading = false; }
+  finally { reloading = false; scanLoading = false; }
   if (after) after();
   if (active) render();
-  if (profile.enabled) profile.duration('reload', started);
+  if (profile.enabled && !startup) profile.duration('reload', started);
 }
 
 const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
@@ -306,7 +309,7 @@ function frame(cols, rows) {
   // cabeceras
   const hl = S.focus === 0 ? C.accent + C.bold : C.dim;
   const hr = S.focus === 1 ? C.accent + C.bold : C.dim;
-  lines.push(B('│') + fit([[' ' + T.projects, hl], ['  ' + V.length, C.dim], [S.loading ? '  ' + spin() : '', C.accent]], lw) + B('│') +
+  lines.push(B('│') + fit([[' ' + T.projects, hl], ['  ' + V.length, C.dim], [(scanLoading || S.loading) ? '  ' + spin() : '', C.accent]], lw) + B('│') +
     fit([[' ' + T.sessions, hr], [cur ? ' · ' + cur.p.name : '', C.dim]], rw) + B('│'));
   lines.push(B('├' + '─'.repeat(lw) + '┼' + '─'.repeat(rw) + '┤'));
 
@@ -467,7 +470,7 @@ function frameTree(W, H) {
   S.coff = scroll(S.coff, S.c, bodyH);
   const lines = [];
   const searchOn = !S.fb && !S.qs && S.prompt === null && !S.help && (S.searching || !!S.query.trim()); // hay una búsqueda en marcha
-  const head = [[' » ', C.brand], ['Hop', C.brand + C.bold], ['deck', C.text + C.bold], [' ' + provider.label, C.dim], ['  ' + S.projects.length, C.dim], [S.loading && !searchOn ? '  ' + spin() : '', C.accent], ...liveSummary()];
+  const head = [[' » ', C.brand], ['Hop', C.brand + C.bold], ['deck', C.text + C.bold], [' ' + provider.label, C.dim], ['  ' + S.projects.length, C.dim], [(scanLoading || S.loading) && !searchOn ? '  ' + spin() : '', C.accent], ...liveSummary()];
   // «⌕ / buscar» siempre a la vista, arriba a la derecha (sin la palabra si el título y los chats abiertos ya ocupan el sitio)
   const headW = head.reduce((a, [t]) => a + strW(t), 0);
   if (EMBED && !searchOn && !(S.fb && !S.qs)) {
@@ -588,7 +591,7 @@ function frameTree(W, H) {
 }
 
 const tmux = (...a) => cp.execFileSync('tmux', a, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-const tmuxConfig = () => path.resolve(provider.isCodex ? codexHistory.CONFIG_DIR : CONFIG_DIR);
+const tmuxConfig = () => path.resolve(provider.isCodex ? codexHistory().CONFIG_DIR : CONFIG_DIR);
 const sessionName = () => tmuxSession(provider.id, tmuxConfig());
 const tmuxProviderEnv = () => ['HOPDECK_PROVIDER=' + provider.id, (provider.isCodex ? 'CODEX_HOME=' : 'CLAUDE_CONFIG_DIR=') + tmuxConfig()];
 const sq = (x) => `'${String(x).replace(/'/g, "'\\''")}'`;
@@ -639,15 +642,35 @@ function refreshLive() {
   } catch { /* sin tmux */ }
 }
 
-function reloadKeep() {
-  const e = flatList()[S.c];
-  return reloadAsync(() => {
-    if (!e) return;
-    const same = (x) => x.t === e.t && x.p.key === e.p.key && (e.t !== 's' || x.s.id === e.s.id);
-    const i = flatList().findIndex(same);
-    if (i >= 0) S.c = i;
-  });
+function selectionRestore() {
+  if (SIDEBAR || EMBED) {
+    const e = flatList()[S.c], open = S.projects.find((p) => p.key === S.open);
+    return () => {
+      if (open && !S.projects.some((p) => p.key === open.key)) S.open = S.projects.find((p) => samePath(p.cwd, open.cwd))?.key ?? null;
+      if (!e) return;
+      const key = S.projects.some((p) => p.key === e.p.key) ? e.p.key : S.projects.find((p) => samePath(p.cwd, e.p.cwd))?.key;
+      const sameSession = (s) => s.id === e.s.id || s.prior?.includes(e.s.id);
+      const sameRow = (x) => x.t === e.t && x.p.key === key && (e.t === 's' ? sameSession(x.s) : e.t !== 'l' || x.key === e.key);
+      let rows = flatList(), i = rows.findIndex(sameRow);
+      if (i < 0 && e.t === 's' && S.open === key && view().find((v) => v.p.key === key)?.ss.some(sameSession)) {
+        S.more.add(key); rows = flatList(); i = rows.findIndex(sameRow);
+      }
+      if (i < 0) i = rows.findIndex((x) => x.t === 'p' && x.p.key === key);
+      if (i >= 0) S.c = i;
+    };
+  }
+  const cur = view()[S.pi], session = cur?.ss[S.si - 1];
+  return () => {
+    if (!cur) return;
+    const list = view(), i = list.findIndex((v) => v.p.key === cur.p.key);
+    if (i < 0) return;
+    S.pi = i;
+    if (session) S.si = list[i].ss.findIndex((s) => s.id === session.id || s.prior?.includes(session.id)) + 1;
+  };
 }
+
+const reloadKeep = () => reloadAsync();
+const closeClaudeHistory = () => { historyAbort.abort(); historyScanner.closeWatcher(); };
 
 function qsItems() {
   const version = flatList(), q = S.qs.q.trim();
@@ -1276,7 +1299,7 @@ async function imagesOf(x) {
   const key = provider.isCodex ? 'codex:' + x.id : x.file, hit = IMG.get(key);
   if (hit && hit.m === x.mtime && Date.now() < hit.until) return hit.images;
   const entry = { m: x.mtime, until: provider.isCodex ? Date.now() + 2000 : Infinity,
-    images: provider.isCodex ? codexHistory.imagesSession(x, maxImages()) : extractImages(x.file) };
+    images: provider.isCodex ? codexHistory().imagesSession(x, maxImages()) : extractImages(x.file) };
   IMG.set(key, entry);
   try { return await entry.images; } catch (err) { if (IMG.get(key) === entry) IMG.delete(key); throw err; }
 }
@@ -1444,7 +1467,7 @@ async function imageForMarker(sh, n, y) {
   try {
     const sess = await shownSession(sh);
     if (!sess) return null;
-    if (provider.isCodex) return await codexHistory.imageForNumber(sess, n, codexMarkerOffset(sh.term, y, n));
+    if (provider.isCodex) return await codexHistory().imageForNumber(sess, n, codexMarkerOffset(sh.term, y, n));
     const imgs = await imagesOf(sess);
     let img = imgs.find((im) => im.n === n) || (imgs.some((im) => im.n) ? null : imgs[n - 1]) || null;
     if (!img && imgs.length >= maxImages()) img = await images.findImageByNumber(sess.file, n); // pasó el límite de la galería: se busca en todo el archivo
@@ -1544,7 +1567,7 @@ function previewFor(x) {
   if (hit && hit.m === x.mtime) return hit.msgs;
   PREV.set(key, { m: x.mtime, msgs: null });
   if (provider.isCodex) {
-    codexHistory.previewSession(x, previewMsgs()).then((msgs) => {
+    codexHistory().previewSession(x, previewMsgs()).then((msgs) => {
       PREV.set(key, { m: x.mtime, msgs }); if (active) render();
     }, () => {
       PREV.set(key, { m: x.mtime, msgs: x.first ? [{ role: 'user', text: x.first }] : [] }); if (active) render();
@@ -1665,7 +1688,7 @@ function renderEmbed() {
   const rowsOut = [];
   // sin chat abierto: vista previa de la conversación seleccionada en la lista
   const selEnt = !sh && !S.help && !S.qs ? flatList()[S.c] : null;
-  const pvMsgs = selEnt && selEnt.t === 's' ? previewFor(selEnt.s) : null;
+  const pvMsgs = !cachePaint && selEnt?.t === 's' ? previewFor(selEnt.s) : null;
   const pvRows = pvMsgs && pvMsgs.length ? previewRows(pvMsgs, rw, th, T.prevInfo(ago(selEnt.s.mtime), pvMsgs.length)) : null;
   const hdr = sh || (selEnt && selEnt.t === 's' ? { project: selEnt.p.name, title: selEnt.s.title, branch: gitBranch(selEnt.p.cwd), file: selEnt.s.file } : null);
   const gRows = E.gallery ? galleryRows(rw, th) : null;
@@ -1684,7 +1707,7 @@ function renderEmbed() {
     const right = gRows ? (y === 0 ? fit([[' ' + E.gallery.project, C.accent + C.bold], [' › ' + E.gallery.title, C.text],
         [E.gallery.images.length ? `   ▣ ${E.gallery.i + 1}/${E.gallery.images.length}` + (gd ? ` · ${gd.w}×${gd.h}` : '') : '', C.dim]], rw)
         : y === 1 ? C.faint + '─'.repeat(rw) + R : gRows[ty])
-      : y === 0 ? headerRow(hdr, rw, hdr ? chatStats(chatFile(hdr)) : undefined) : y === 1 ? C.faint + '─'.repeat(rw) + R
+      : y === 0 ? headerRow(hdr, rw, hdr && !cachePaint ? chatStats(chatFile(hdr)) : undefined) : y === 1 ? C.faint + '─'.repeat(rw) + R
       : sh && sh.ready ? (popRow(ty) || termRow(sh.term, ty, rw, selRange(ty, rw))) : sh ? loaderRow(ty, rw, th, sh.title) : pvRows ? pvRows[ty] : idleRow(ty, rw, th);
     rowsOut.push((left ? (left[y] || ' '.repeat(SW)) + div : '') + right + (gitR ? gdiv + gitR[y] : ''));
   }
@@ -2143,7 +2166,9 @@ const quit = createShutdown({
     cleanExports,
     () => { if (EMBED || SIDEBAR) rememberState(); },
     () => { if (EMBED) embedKillAll(); },
-    () => codexHistory.close(),
+    closeCodexHistory,
+    closeClaudeHistory,
+    cacheSave,
   ],
   report: (error) => fs.writeSync(process.stderr.fd, String(error?.stack || error) + '\n'),
   exit: (code) => {
@@ -2183,7 +2208,7 @@ async function launch(project, session) {
   if (!findClaude(provider.id)) {
     if (settingUpProvider) return;
     settingUpProvider = true;
-    const wasActive = active; leave(); codexHistory.close();
+    const wasActive = active; leave(); closeCodexHistory();
     let ready = false;
     try { ready = await ensureSelectedProvider(); }
     catch (error) { process.stdout.write(clean(error.message) + '\n'); }
@@ -2269,7 +2294,7 @@ function onKey(raw) {
       return launch(cur.p, S.si === 0 ? null : cur.ss[S.si - 1]);
     case 'n': if (cur) return launch(cur.p, null); break;
     case '/': S.searching = true; S.focus = 0; break;
-    case 'r': reloadAsync(() => { const i = view().findIndex((x) => cur && x.p.key === cur.p.key); if (i >= 0) S.pi = i; }); break;
+    case 'r': reloadKeep(); break;
     case 'H': S.showHidden = !S.showHidden; invalidateView(); break;
     case 'p': case 'x':
       if (cur) {
@@ -2388,11 +2413,16 @@ async function run() {
     else if (EMBED) for (const token of tokens) consumeTermReply(token);
   });
   enter();
-  splash(0, 0);
-  const tick = setInterval(() => { frameN++; splash(prog[0], prog[1]); }, 90);
-  const prog = [0, 0];
-  try { replaceProjects(await scanAsync((d, t) => { prog[0] = d; prog[1] = t; })); }
-  finally { clearInterval(tick); invalidate(); }
+  const cached = provider.isCodex ? null : hist.projectsFromCache();
+  const warm = cached !== null;
+  if (warm) { replaceProjects(finishScan(cached)); scanLoading = true; ensureSpin(); }
+  else {
+    splash(0, 0);
+    const prog = [0, 0];
+    const tick = setInterval(() => { frameN++; splash(prog[0], prog[1]); }, 90);
+    try { replaceProjects(await scanAsync((d, t) => { prog[0] = d; prog[1] = t; })); }
+    finally { clearInterval(tick); invalidate(); }
+  }
   if (SIDEBAR || EMBED) {
     S.open = S.projects[0] && S.projects[0].key;
     restoreState();
@@ -2401,15 +2431,19 @@ async function run() {
   process.stdout.on('resize', EMBED ? embedResize : () => { invalidate(); render(); });
   if (EMBED) setInterval(pollChats, 400);
   if (EMBED) setInterval(() => { if (active && E.git && embedLayout().GW) scheduleRender(); }, 4000); // el panel de git se refresca solo
-  setInterval(() => { // lista siempre al día
+  const pollHistory = () => {
     if (S.loading || reloading || S.searching || S.query || S.prompt !== null || S.help) return;
-    if (SIDEBAR || EMBED) { const e = flatList()[S.c]; reloadAsync(() => { if (!e) return; const i = flatList().findIndex((x) => x.t === e.t && x.p.key === e.p.key && (e.t !== 's' || x.s.id === e.s.id)); if (i >= 0) S.c = i; }, true); }
-    else { const cur = view()[S.pi]; reloadAsync(() => { if (!cur) return; const i = view().findIndex((v) => v.p.key === cur.p.key); if (i >= 0) S.pi = i; }, true); }
-  }, profile.reloadMs);
+    void reloadAsync(null, true, { incremental: true });
+  };
+  setInterval(pollHistory, profile.reloadMs);
   inputReady = true;
+  cachePaint = warm;
   if (nestedTmux) flash(EMBED ? T.tmuxNested : T.tmuxNestedFull);
   else render();
+  cachePaint = false;
   profile.baseline();
+  if (warm) void reloadAsync(null, false, { startup: true });
+  if (!provider.isCodex) historyScanner.watchProjects(pollHistory);
 }
 
 function doctor() {
@@ -2418,11 +2452,11 @@ function doctor() {
   console.log(`\n  ${C.brand}${C.bold}» Hop${R}${C.text}${C.bold}deck doctor${R}  ${C.dim}v${VERSION}${R}\n`);
   if (parseInt(process.versions.node, 10) < 22) bad(T.dcNodeOld(process.version), T.dcNodeOldHint);
   else ok(`Node ${process.version} · ${process.platform} ${process.arch}`);
-  const histDir = shortPath(provider.isCodex ? codexHistory.CONFIG_DIR : path.join(CONFIG_DIR, 'projects'));
+  const histDir = shortPath(provider.isCodex ? codexHistory().CONFIG_DIR : path.join(CONFIG_DIR, 'projects'));
   const bin = findClaude(provider.id);
   bin ? ok(T.dcClaude(shortPath(bin))) : bad(T.dcNoClaude, provider.isCodex ? 'npm install -g @openai/codex' : WIN ? T.dcInstallWin : T.dcInstallUnix);
   try {
-    const n = provider.isCodex ? (bin ? codexHistory.scanSync().length : 0) : projectDirs().length;
+    const n = provider.isCodex ? (bin ? codexHistory().scanSync().length : 0) : projectDirs().length;
     n ? ok(T.dcHist(n, histDir)) : bad(T.dcNoHist(histDir), T.dcNoHistHint);
   } catch (err) { bad(clean(err.message), 'codex app-server'); }
   const env = process.env, tmuxVersion = installedTmux(), deps = loadDeps();
@@ -2802,7 +2836,7 @@ function main() {
 
 if (require.main === module) {
   if (profile.enabled) profile.start(() => ({ IMG: IMG.size, PREV: PREV.size, GITC: GITC.size, BRANCH: BRANCH.size, STATS: STATS.size }));
-  process.on('exit', () => { if (!shuttingDown) { if (active || idleCursor || process.stdin.isRaw) restoreTerminal(true); safely(() => codexHistory.close()); } });
+  process.on('exit', () => { if (!shuttingDown) { if (active || idleCursor || process.stdin.isRaw) restoreTerminal(true); safely(closeCodexHistory); safely(closeClaudeHistory); safely(cacheSave); } });
   try { main(); } catch (err) { if (idleCursor) quit(1, err); else { console.error(err.message); process.exitCode = 1; } }
 }
 else {

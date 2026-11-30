@@ -867,3 +867,24 @@ test('SIGHUP restores the terminal, removes image exports, and exits with 129', 
     assert.ok(!fs.existsSync(exported));
   } finally { await h.close(); }
 });
+
+test('Claude warm startup paints the cached list and keeps the selected session across reload', opts, async () => {
+  const root = tmp('hopdeck-ui-warm-'), fx = makeFixture(root, [alpha()]);
+  const cwd = fx.cwds.alpha, cache = path.join(root, 'cache.json'), config = path.join(root, 'cfg.json');
+  const profile = path.join(root, 'profile.jsonl');
+  const seed = launchHub({ root, fx, cwd });
+  try {
+    await seed.waitFor(/Sesión dos/, 'cold list');
+    assert.ok(fs.existsSync(cache));
+  } finally { await seed.close(); seed.term.dispose(); }
+  fs.writeFileSync(config, JSON.stringify({ welcomeSeen: true, last: { open: 'alpha', e: { t: 's', pk: 'alpha', sid: 'e2' } } }));
+  const h = launchHub({ root, fx, cwd, env: { HOPDECK_PROFILE: profile, HOPDECK_RELOAD_MS: '500' } });
+  try {
+    await h.waitFor(/▌ +Sesión dos/, 'cached list with restored selection');
+    const log = fs.readFileSync(profile, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.ok(log.findIndex((r) => r.ev === 'firstListRender') < log.findIndex((r) => r.ev === 'scanStart'));
+    makeFixture(root, [{ name: 'alpha', sessions: [{ id: 'insert', first: 'shown after reload', ai: 'Sesión nueva', ageH: 0.5 }] }]);
+    await h.waitFor(/Sesión nueva/, 'new session after reload');
+    assert.match(h.screen(), /▌ +Sesión dos/);
+  } finally { await h.close(); h.term.dispose(); }
+});
