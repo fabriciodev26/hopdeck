@@ -16,7 +16,7 @@ const rubric = {
   e: ['Streaming renderEmbed p95', 'ms', 4, 12, 30, 15],
   f: ['Streaming key latency p95', 'ms', 16, 50, 120, 10],
   g: ['Memory RSS growth', 'MB', 50, 200, 500, 10],
-  h: ['4K decode (slower format)', 'ms', 50, 250, 1000, 10],
+  h: ['4K decode: UI block (slower format)', 'ms', 50, 250, 1000, 10],
 };
 
 const USAGE = 'Usage: node scripts/bench.js [--quick] [--sessions N] [--only a,b,...] [--cols N] [--rows N] [--out file.json]';
@@ -257,7 +257,7 @@ async function run(opt, root) {
       }
     });
     const baseline = log.find((row) => row.ev === 'sample' && row.reason === 'baseline'), end = log.findLast((row) => row.ev === 'sample');
-    assert.equal(end.maps.IMG, galleries);
+    assert(end.maps.IMG <= 3, `IMG retained ${end.maps.IMG} conversations after ${galleries} galleries`);
     assert.equal(end.maps.PREV, previews);
     const mb = (end.rss - baseline.rss) / 1e6;
     add('g', mb, Object.entries(end.maps).map(([name, size]) => `${name} ${size}`).join(', '),
@@ -284,9 +284,28 @@ async function run(opt, root) {
       return { decodeMs, scaleMs, sixelMs: totalMs - decodeMs - scaleMs, totalMs };
     };
     const pngTime = time(png), jpegTime = time(jpeg);
-    add('h', Math.max(pngTime.decodeMs, jpegTime.decodeMs),
-      `PNG/JPEG decode ${fmt(pngTime.decodeMs)}/${fmt(jpegTime.decodeMs)} ms, full pipeline ${fmt(pngTime.totalMs)}/${fmt(jpegTime.totalMs)} ms`,
-      { png: pngTime, jpeg: jpegTime });
+    const gallery = async (data, name) => {
+      const session = { ...fixtureSession(0, undefined, true), toolImage: data.toString('base64') };
+      const fx = makeFixture(path.join(root, name + '-history'), [{ name, sessions: [session] }]);
+      const { result: wallMs, log } = await hub(opt, root, name, fx, async (term) => {
+        await screen(term, /Preview marker 000000/, 'jj');
+        await sleep(50); // deja que se establezca el monitor antes de abrir la galería
+        const start = performance.now();
+        const rendered = await screen(term, /3840×2160/, 'i');
+        await sleep(50); // permite al monitor registrar el último retraso
+        await screen(term, /Preview marker 000000/, 'i');
+        return rendered - start;
+      });
+      const eventLoop = log.findLast((row) => row.ev === 'sample').eventLoop;
+      assert(eventLoop, 'No event loop samples collected during gallery run');
+      return { wallMs, eventLoop };
+    };
+    const galleryPng = await gallery(png, 'gallery-png'), galleryJpeg = await gallery(jpeg, 'gallery-jpeg');
+    // La rúbrica puntúa el bloqueo de la interfaz: el retraso máximo del bucle de eventos mientras la galería decodifica.
+    // (Antes de mover la decodificación a un hilo aparte ese bloqueo era el propio tiempo de decodificación.)
+    add('h', Math.max(galleryPng.eventLoop.max, galleryJpeg.eventLoop.max),
+      `gallery loop max PNG/JPEG ${fmt(galleryPng.eventLoop.max)}/${fmt(galleryJpeg.eventLoop.max)} ms, decode ${fmt(pngTime.decodeMs)}/${fmt(jpegTime.decodeMs)} ms, full pipeline ${fmt(pngTime.totalMs)}/${fmt(jpegTime.totalMs)} ms`,
+      { png: pngTime, jpeg: jpegTime, galleryPng, galleryJpeg });
   }
   return results;
 }

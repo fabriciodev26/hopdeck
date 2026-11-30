@@ -28,9 +28,12 @@ const hist = require('../lib/history');
 const { CONFIG_DIR, CACHE_FILE, textOf, isType, cacheLoad, cacheSave, readSession, decodeDir, projectDirs, buildProject, beginScan, endScan } = hist;
 const images = require('../lib/images');
 const { urlAt, openUrl, spawnOpener } = require('../lib/links');
-const { encodeSixel } = require('../lib/sixel');
+const { LRU } = require('../lib/lru');
+const { createImageWorker } = require('../lib/image-worker');
+const imageWorker = createImageWorker();
 const gitlib = require('../lib/git');
 const deepsearch = require('../lib/deepsearch');
+const { createBackground, coalesceMouse } = require('../lib/background');
 const { collectImages, decodePNG, decodeImage, scaleBox, fitSize, halfBlocks } = images;
 const { parseKeys, KEYMAP, printable, editBuf, normalizeKeys, isCopyKey } = require('../lib/keys');
 const { stripJsonc, wtCtrlV, wtSettingsFile } = require('../lib/windows-terminal');
@@ -132,7 +135,7 @@ function toggleProject(p, field) {
 }
 
 // Se llama en cada dibujo; en WSL leer un archivo de /mnt/c cuesta unos 4 ms, así que el resultado se guarda unos segundos.
-const BRANCH = new Map();
+const BRANCH = new LRU(256);
 function gitBranch(cwd) {
   const now = Date.now(), hit = BRANCH.get(cwd);
   if (hit && now - hit.t < 3000) return hit.v;
@@ -274,7 +277,8 @@ function queryChanged() {
     const list = (deepPrev && q.startsWith(deepPrev.q) ? all.filter((x) => deepPrev.hits.has(x.id)) : all).filter((x) => x.file);
     const idOf = new Map(list.map((x) => [x.file, x.id]));
     S.deepHits = hits; // se va llenando: los aciertos aparecen en la lista según se encuentran
-    const job = deepsearch.deepSearch(list.map((x) => x.file), q, (file) => { if (tok !== deepTok) return; hits.add(idOf.get(file)); invalidateView(); if (active) scheduleRender(); });
+    const files = cacheLoad().files;
+    const job = deepsearch.deepSearch(list.map((x) => ({ file: x.file, size: files[x.file]?.z })), q, (file) => { if (tok !== deepTok) return; hits.add(idOf.get(file)); invalidateView(); if (active) scheduleRender(); });
     deepJob = job;
     job.done.then(() => { if (tok === deepTok) { deepPrev = { q, hits }; S.loading = false; deepJob = null; if (active) render(); } });
   }, 250);
@@ -1122,14 +1126,19 @@ function dragPanel(which, x) {
 
 // ───────────────────────── panel de git (tercer panel, F8) ─────────────────────────
 const GIT_W = 38, GIT_MIN_CHAT = 60;
-const GITC = new Map(); // carpeta → { t, loading, data }
-/** Estado de git de la carpeta, de la caché; si tiene más de 4 s se vuelve a leer en segundo plano. */
-function gitInfo(cwd) {
+const GITC = new LRU(32); // carpeta → { t, loading, read }
+let background;
+function gitInfo(cwd, checkNow = false) {
   const hit = GITC.get(cwd), now = Date.now();
-  if (hit && (hit.loading || now - hit.t < 4000)) return hit.data;
-  GITC.set(cwd, { t: hit ? hit.t : 0, loading: true, data: hit ? hit.data : null });
-  gitlib.readGit(cwd).then((data) => { GITC.set(cwd, { t: Date.now(), loading: false, data }); if (active && E.git) scheduleRender(); });
-  return hit ? hit.data : null;
+  if (hit && (hit.loading || (!checkNow && (background?.focused === false || now - hit.t < 4000)))) return hit.read?.data ?? null;
+  const entry = { t: now, loading: true, read: hit?.read };
+  GITC.set(cwd, entry);
+  gitlib.refreshGit(cwd, entry.read).then((result) => {
+    const changed = entry.read !== result;
+    entry.read = result; entry.t = Date.now(); entry.loading = false;
+    if (changed && GITC.peek(cwd) === entry && active && E.git) scheduleRender();
+  });
+  return entry.read?.data ?? null;
 }
 const gitCwd = () => {
   const sh = E.sessions.get(E.shown);
@@ -1289,7 +1298,7 @@ function loaderRow(y, width, height, title) {
 // ───────────────────────── imágenes de las conversaciones ─────────────────────────
 // Claude Code guarda las imágenes adjuntas como bloques base64 dentro del historial. Se muestran con
 // "medios bloques" (▀: dos píxeles por celda), que funciona en cualquier terminal con color.
-const IMG = new Map(); // archivo → { m, images }
+const IMG = new LRU(3, 150 * 1024 * 1024); // archivo → { m, images }
 
 const maxImages = () => (CFG.maxImages > 0 ? CFG.maxImages : 200); // configurable en ~/.hopdeck.json
 const previewMsgs = () => (CFG.previewMsgs > 0 ? CFG.previewMsgs : 12);
@@ -1301,7 +1310,11 @@ async function imagesOf(x) {
   const entry = { m: x.mtime, until: provider.isCodex ? Date.now() + 2000 : Infinity,
     images: provider.isCodex ? codexHistory().imagesSession(x, maxImages()) : extractImages(x.file) };
   IMG.set(key, entry);
-  try { return await entry.images; } catch (err) { if (IMG.get(key) === entry) IMG.delete(key); throw err; }
+  try {
+    const list = await entry.images;
+    if (IMG.peek(key) === entry) IMG.weigh(key, list.reduce((bytes, im) => bytes + im.data.length * 2, 0));
+    return list;
+  } catch (err) { if (IMG.peek(key) === entry) IMG.delete(key); throw err; }
 }
 
 /** Abre un archivo o carpeta con el programa por defecto del sistema. */
@@ -1353,9 +1366,10 @@ function cleanExports() { for (const d of EXPORT_DIRS) { try { fs.rmSync(d, { re
 
 async function openGallery(project, x) {
   const g = { project, title: x.title, file: x.file, id: x.id, images: [], i: 0, loading: true, pending: false, dec: new Map(), cache: new Map() };
+  if (E.hover) E.hover.g.pending = false;
   E.gallery = g; ensureSpin(); render();
   try { g.images = await imagesOf(x); } catch { g.images = []; }
-  g.loading = false; render();
+  g.loading = false; if (E.gallery === g && active) render();
 }
 
 /** Galería del chat abierto: si es nuevo, su archivo es la sesión más reciente del proyecto. */
@@ -1428,24 +1442,17 @@ async function openGalleryShown() {
 /** Cuadro flotante con la imagen del hover: se dibuja sobre el chat, pegado a la marca [Image #N], sin tapar el resto. */
 function hoverPopup(hv, rw, th) {
   const g = hv.g, img = g.images[0]; if (!img) return null;
-  if (!g.dec.has(0) && !g.pending) {
-    g.pending = true; ensureSpin();
-    setImmediate(() => { let d = false; try { d = decodeImage(img) || false; } catch { d = false; } g.dec.set(0, d); g.pending = false; if (active) render(); });
-  }
+  const sxOn = sixelOn();
+  const layout = sxOn ? { maxW: Math.max(8, Math.min(rw - 6, 36)), maxH: Math.max(2, Math.min(th - 5, 9)), cw: E.cell.w, ch: E.cell.h }
+    : { maxW: Math.max(8, Math.min(rw - 6, 96)), maxH: Math.max(2, Math.min(th - 6, 18)) * 2 };
+  const { result, key } = galleryImage(g, layout, () => E.hover === hv && !E.gallery);
   const d = g.dec.get(0), lab = ` [Image #${hv.n}] `;
   let rows, tw, sx = null;
-  if (d && d.rgba && sixelOn()) { // imagen real: se deja un hueco en blanco del tamaño de la imagen y se dibuja encima con Sixel
-    const cw = E.cell.w, ch = E.cell.h, maxCols = Math.max(8, Math.min(rw - 6, 36)), maxRows = Math.max(2, Math.min(th - 5, 9)); // vista previa pequeña: como mucho 36×9 celdas
-    const k = Math.min((maxCols * cw) / d.w, (maxRows * ch) / d.h, 3);
-    const iw = Math.max(1, Math.min(maxCols, Math.round((d.w * k) / cw))), ih = Math.max(1, Math.min(maxRows, Math.round((d.h * k) / ch))), key = `sx:${iw}x${ih}`;
-    let data = g.cache.get(key);
-    if (!data) { data = encodeSixel(scaleBox(d.rgba, d.w, d.h, iw * cw, ih * ch), iw * cw, ih * ch); g.cache.clear(); g.cache.set(key, data); }
-    sx = { data, iw, ih, key }; tw = iw; rows = Array.from({ length: ih }, () => ' '.repeat(iw));
-  } else if (d && d.rgba) {
-    const sz = fitSize(d.w, d.h, Math.max(8, Math.min(rw - 6, 96)), Math.max(2, Math.min(th - 6, 18)) * 2), key = `${sz.tw}x${sz.th}`;
-    let hb = g.cache.get(key);
-    if (!hb) { hb = halfBlocks(scaleBox(d.rgba, d.w, d.h, sz.tw, sz.th), sz.tw, sz.th); g.cache.clear(); g.cache.set(key, hb); }
-    rows = hb; tw = sz.tw;
+  if (result?.iw) {
+    const { display: data, iw, ih } = result;
+    sx = { data, iw, ih, key: hv.k + ':' + key }; tw = iw; rows = Array.from({ length: ih }, () => ' '.repeat(iw));
+  } else if (result) {
+    rows = result.display; tw = result.tw;
   } else {
     const txt = d === undefined ? spin() + ' …' : `${T.imgNoPrev} (${img.media || '?'})`; // el formato ayuda a saber por qué no se pudo leer
     tw = Math.max(strW(lab) + 1, Math.min(strW(txt) + 2, Math.max(8, rw - 4)));
@@ -1519,6 +1526,30 @@ function hoverChat(sh, x, y) {
   })();
 }
 
+function pruneGallery(g) {
+  for (const map of [g.dec, g.cache]) for (const index of map.keys()) if (Math.abs(index - g.i) > 2) map.delete(index);
+}
+
+function galleryImage(g, layout, visible) {
+  const i = g.i, key = `${layout.maxW}:${layout.maxH}:${layout.cw || 0}:${layout.ch || 0}`;
+  const hit = g.cache.get(i), decoded = g.dec.get(i);
+  if (hit?.key === key) { g.pending = false; return { result: hit.result, key }; }
+  if (decoded === false) { g.pending = false; return {}; }
+  if (g.pending?.i === i && g.pending.key === key) return {};
+  const job = g.pending = { i, key };
+  const current = () => visible() && g.i === i && g.pending === job;
+  if (decoded) g.dec.delete(i); // el búfer pasa al hilo y se recupera con el resultado
+  ensureSpin();
+  imageWorker.request({ img: decoded ? null : g.images[i], decoded, layout }, current).then((result) => {
+    if (!current()) { if (g.pending === job) g.pending = false; return; }
+    g.pending = false; g.dec.set(i, result?.decoded || false);
+    if (result) g.cache.set(i, { key, result: { ...result, decoded: undefined, w: result.decoded.w, h: result.decoded.h } });
+    else g.cache.delete(i);
+    if (active) scheduleRender();
+  });
+  return {};
+}
+
 function galleryRows(rw, th, g = E.gallery) {
   const rows = [], blank = ' '.repeat(rw);
   const center = (segs) => { const t = segs.map((q) => q[0]).join(''); const pad = Math.max(0, Math.floor((rw - strW(t)) / 2)); return ' '.repeat(pad) + fit(segs, Math.max(1, rw - pad)); };
@@ -1527,17 +1558,11 @@ function galleryRows(rw, th, g = E.gallery) {
   else if (!g.images.length) content = [center([[T.noImages, C.dim]])];
   else {
     const img = g.images[g.i];
-    if (!g.dec.has(g.i) && !g.pending) {
-      g.pending = true; ensureSpin();
-      setImmediate(() => { let d = false; try { d = decodeImage(img) || false; } catch { d = false; } g.dec.set(g.i, d); g.pending = false; if (active) render(); });
-    }
-    const d = g.dec.get(g.i);
-    if (d === undefined) content = [center([[spin() + '  ' + T.decoding, C.accent]])];
-    else if (d === false) content = [center([[T.imgNoPrev, C.warn]]), center([[img.media + ' · o', C.dim]])];
+    const { result } = galleryImage(g, { maxW: rw, maxH: body * 2 }, () => E.gallery === g);
+    if (g.dec.get(g.i) === false) content = [center([[T.imgNoPrev, C.warn]]), center([[img.media + ' · o', C.dim]])];
+    else if (!result) content = [center([[spin() + '  ' + T.decoding, C.accent]])];
     else {
-      const { tw, th: th2 } = fitSize(d.w, d.h, rw, body * 2), key = `${g.i}:${tw}x${th2}`;
-      let img2 = g.cache.get(key);
-      if (!img2) { img2 = halfBlocks(scaleBox(d.rgba, d.w, d.h, tw, th2), tw, th2); g.cache.clear(); g.cache.set(key, img2); }
+      const { tw, display: img2 } = result;
       const pad = Math.floor((rw - tw) / 2);
       content = img2.map((l) => ' '.repeat(pad) + l + ' '.repeat(Math.max(0, rw - pad - tw)));
     }
@@ -1556,21 +1581,24 @@ function galleryKey(raw) {
   else if (k === 'home') g.i = 0;
   else if (k === 'end') g.i = Math.max(0, n - 1);
   else if (k === 'o' && n) { cleanExports(); const { files } = exportImages(g.images); if (files[g.i]) openerMessage(openExternal, files[g.i], T.imgFolder, T.imgOpenFailed).then(openerNote); else E.note = { t: T.imgNoPrev, until: Date.now() + 2500 }; }
-  render();
+  if (g.pending && g.pending.i !== g.i) g.pending = false;
+  pruneGallery(g); render();
 }
 
 // Vista previa de los últimos mensajes de la conversación seleccionada (cuando no hay un chat abierto).
-const PREV = new Map();
+const PREV = new LRU(200);
 function previewFor(x) {
   const key = provider.isCodex ? x.id : x.file;
   const hit = PREV.get(key);
   if (hit && hit.m === x.mtime) return hit.msgs;
-  PREV.set(key, { m: x.mtime, msgs: null });
+  const entry = { m: x.mtime, msgs: null };
+  PREV.set(key, entry);
+  const finish = (msgs) => { entry.msgs = msgs; if (PREV.peek(key) === entry && active) render(); };
   if (provider.isCodex) {
     codexHistory().previewSession(x, previewMsgs()).then((msgs) => {
-      PREV.set(key, { m: x.mtime, msgs }); if (active) render();
+      finish(msgs);
     }, () => {
-      PREV.set(key, { m: x.mtime, msgs: x.first ? [{ role: 'user', text: x.first }] : [] }); if (active) render();
+      finish(x.first ? [{ role: 'user', text: x.first }] : []);
     });
     return null;
   }
@@ -1592,8 +1620,7 @@ function previewFor(x) {
         }
       } finally { await fh.close(); }
     } catch { msgs = []; }
-    PREV.set(x.file, { m: x.mtime, msgs });
-    if (active) render();
+    finish(msgs);
   })();
   return null;
 }
@@ -1621,7 +1648,7 @@ function previewRows(msgs, width, height, info = '') {
 
 /** Título del panel del chat: proyecto › conversación  ⎇ rama */
 // ── Estadísticas de la conversación (mensajes, tokens, herramientas, modelo), en la fila del título del chat ──
-const STATS = new Map(); // archivo → { st, sum, at, busy, m, z }; solo se guardan las últimas conversaciones vistas
+const STATS = new LRU(12); // archivo → { st, sum, at, busy, m, z }; solo se guardan las últimas conversaciones vistas
 let sidIdx = { src: null, map: new Map() };
 /** Archivo de una conversación por su id (la lista se recorre una vez por escaneo). */
 function fileOfSid(sid) {
@@ -1637,8 +1664,7 @@ function chatStats(file) {
   if (provider.isCodex) return undefined;
   if (!file) return undefined;
   let e = STATS.get(file);
-  if (e) { STATS.delete(file); STATS.set(file, e); } // los más recientes al final
-  else { e = { st: stats.newState(), sum: null, at: 0, busy: false, m: -1, z: -1 }; STATS.set(file, e); if (STATS.size > 12) STATS.delete(STATS.keys().next().value); }
+  if (!e) { e = { st: stats.newState(), sum: null, at: 0, busy: false, m: -1, z: -1 }; STATS.set(file, e); }
   const now = Date.now();
   if (!e.busy && now - e.at > (e.sum ? 3000 : 0)) {
     e.at = now;
@@ -1701,9 +1727,9 @@ function renderEmbed() {
   const div = (E.drag === 'side' || E.focus === 'right' ? C.accent : C.faint) + '│' + R;
   const gdiv = (E.drag === 'git' ? C.accent : C.faint) + '│' + R; // la línea que se está arrastrando se resalta
   const gitR = GW ? gitRows(GW, rh) : null;
+  const gd = E.gallery && (E.gallery.dec.get(E.gallery.i) || E.gallery.cache.get(E.gallery.i)?.result);
   for (let y = 0; y < rh; y++) {
     const ty = y - 2; // las 2 primeras filas del panel derecho son el título y su línea
-    const gd = E.gallery && E.gallery.dec.get(E.gallery.i);
     const right = gRows ? (y === 0 ? fit([[' ' + E.gallery.project, C.accent + C.bold], [' › ' + E.gallery.title, C.text],
         [E.gallery.images.length ? `   ▣ ${E.gallery.i + 1}/${E.gallery.images.length}` + (gd ? ` · ${gd.w}×${gd.h}` : '') : '', C.dim]], rw)
         : y === 1 ? C.faint + '─'.repeat(rw) + R : gRows[ty])
@@ -1783,9 +1809,9 @@ function embedLaunch(project, session) {
   p.onData((d) => {
     if (Date.now() >= sess.quietUntil) sess.lastData = Date.now(); // lo que Claude repinta justo tras redimensionar no es trabajo
     // "listo" = ya hay texto visible. En Windows ConPTY manda secuencias de control al arrancar, antes de que Claude dibuje nada.
-    term.write(d, () => { if (!sess.ready && hasContent(term)) sess.ready = true; if (E.shown === key) scheduleRender(); });
+    term.write(d, () => { if (!sess.ready && hasContent(term)) sess.ready = true; if (background?.focused === false) background.update(); if (E.shown === key) scheduleRender(); });
   });
-  setTimeout(() => { if (!sess.ready) { sess.ready = true; if (E.shown === key) scheduleRender(); } }, 20000); // por si el chat nunca imprime
+  setTimeout(() => { if (!sess.ready) { sess.ready = true; if (E.shown === key) scheduleRender(); } }, 20000).unref(); // por si el chat nunca imprime
   p.onExit((ev) => {
     const code = ev && ev.exitCode;
     if ((code || !sess.ready) && !sess.closing) flash(T.exited(code || 0));
@@ -1902,7 +1928,7 @@ function sidebarMouse(b, x, y, type, rows = process.stdout.rows || 30) {
   if (flatList()[i]) { S.c = i; return onKeyTree('\r'); }
 }
 
-function onMouse(b, x, y, type) {
+function onMouse(b, x, y, type, movedBetweenFrames = false) {
   if (E.gallery) return;
   const { SW, GW, rw, rh, th } = embedLayout();
   const sh = E.sessions.get(E.shown);
@@ -1937,7 +1963,7 @@ function onMouse(b, x, y, type) {
   // celda del chat bajo el ratón; `y` es la línea del historial (ver selRange), así que sirve aunque el chat esté desplazado
   const cell = () => { const L = embedLayout(); return { x: clamp(x - x0, 0, L.rw - 1), y: sh.term.buffer.active.viewportY + clamp(y - 3, 0, L.th - 1) }; };
   if ((b & 32) && (b & 3) === 0) { // arrastre
-    if (E.sel && E.sel.down && sh) { E.sel.b = cell(); if (E.sel.a.x !== E.sel.b.x || E.sel.a.y !== E.sel.b.y) E.sel.moved = true; selEdge(sh, y - 3); render(); }
+    if (E.sel && E.sel.down && sh) { E.sel.b = cell(); if (movedBetweenFrames || E.sel.a.x !== E.sel.b.x || E.sel.a.y !== E.sel.b.y) E.sel.moved = true; selEdge(sh, y - 3); render(); }
     return;
   }
   if (type === 'm') { // soltar
@@ -2061,11 +2087,13 @@ function showsBusy(term) {
   return false;
 }
 
+const chatWorking = (x, now) => x.ready && now - x.lastData < 1200 && (process.env.HOPDECK_BUSY === 'output' || showsBusy(x.term));
+
 function pollChats() {
   const now = Date.now(); let changed = false;
   for (const [key, x] of E.sessions) {
     // HOPDECK_BUSY=output devuelve el criterio antiguo (cualquier salida reciente) por si una versión de Claude cambia ese texto
-    const working = x.ready && now - x.lastData < 1200 && (process.env.HOPDECK_BUSY === 'output' || showsBusy(x.term));
+    const working = chatWorking(x, now);
     if (x.working && !working && x.busy) {
       x.busy = false;
       if (E.shown !== key || E.focus !== 'right') { x.unseen = true; E.note = { t: '✔ ' + x.project + ' › ' + x.title, until: now + 6000 }; process.stdout.write('\x07'); notifyDesktop(x.project + ' › ' + x.title); }
@@ -2137,6 +2165,7 @@ function restoreTerminal(sync = false) {
   const reset = active ? terminalReset : idleCursor ? '\x1b[?25h' : '';
   active = idleCursor = false;
   safely(() => hubInput?.reset());
+  safely(() => embeddedMouse.close());
   if (reset) safely(() => (sync ? fs.writeSync(process.stdout.fd, reset) : process.stdout.write(reset)));
   if (process.stdin.isRaw) safely(() => process.stdin.setRawMode(false));
   safely(() => process.stdin.pause());
@@ -2144,7 +2173,7 @@ function restoreTerminal(sync = false) {
 function enter() {
   if (active) return; active = true; invalidate();
   profile.first('enter');
-  process.stdout.write('\x1b[?1049h\x1b[?25l\x1b[2J' + ((EMBED || SIDEBAR) && E.mouse ? mouseModes(true) : '') + (EMBED && process.env.HOPDECK_SIXEL !== '0' ? '\x1b[c\x1b[16t' : '') + (SIDEBAR ? '\x1b[?1004h' : '')); // consulta: ¿admite imágenes (Sixel)? ¿qué tamaño tiene una celda?
+  process.stdout.write('\x1b[?1049h\x1b[?25l\x1b[2J' + ((EMBED || SIDEBAR) && E.mouse ? mouseModes(true) : '') + (EMBED && process.env.HOPDECK_SIXEL !== '0' ? '\x1b[c\x1b[16t' : '') + (EMBED || SIDEBAR ? '\x1b[?1004h' : '')); // consulta: ¿admite imágenes (Sixel)? ¿qué tamaño tiene una celda?
   process.stdin.setRawMode(true); process.stdin.resume();
 }
 function leave() { if (active) restoreTerminal(); }
@@ -2164,6 +2193,8 @@ const quit = createShutdown({
   restore: () => { shuttingDown = true; restoreTerminal(true); },
   cleanup: [
     cleanExports,
+    () => imageWorker.close(),
+    () => background?.close(),
     () => { if (EMBED || SIDEBAR) rememberState(); },
     () => { if (EMBED) embedKillAll(); },
     closeCodexHistory,
@@ -2331,6 +2362,7 @@ const FKEY = {
 function consumeTermReply(s) {
   return /^\x1b\[(?:\?[0-9;]*c|6;\d+;\d+t)$/.test(s) && !parseTermReplies(s, E);
 }
+const embeddedMouse = coalesceMouse((...event) => { if (active) onMouse(...event); });
 function dispatchInput(tokens) {
   let chat = null, outgoing = [];
   const flush = () => {
@@ -2344,8 +2376,13 @@ function dispatchInput(tokens) {
     const f = FKEY[s], right = EMBED && E.focus === 'right' && E.sessions.has(E.shown);
     if (EMBED && consumeTermReply(s)) continue;
     const mouse = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(s);
-    if (mouse) { flush(); if (EMBED || SIDEBAR) (EMBED ? onMouse : sidebarMouse)(+mouse[1], +mouse[2], +mouse[3], mouse[4]); continue; }
-    if (s === '\x1b[I' || s === '\x1b[O') { if (!right && (EMBED || SIDEBAR) && s === '\x1b[I') { flush(); listKey(s); } continue; }
+    if (mouse) { flush(); if (EMBED || SIDEBAR) (EMBED ? embeddedMouse : sidebarMouse)(+mouse[1], +mouse[2], +mouse[3], mouse[4]); continue; }
+    if (s === '\x1b[I' || s === '\x1b[O') {
+      flush();
+      const focused = s === '\x1b[I', caughtUp = background?.focus(focused);
+      if (SIDEBAR && focused && !caughtUp) listKey(s);
+      continue;
+    }
     if ((EMBED || SIDEBAR) && f === 3) { flush(); CFG.mouse = !E.mouse; saveCfg(); setMouse(!E.mouse); continue; }
     if (EMBED && E.gallery) { galleryKey(f === 7 ? '\x1b[18~' : s); continue; }
     if (EMBED && f) {
@@ -2404,13 +2441,27 @@ async function run() {
     if (mode === 'tmux') return bootstrap();
     EMBED = mode === 'embedded';
   }
+  const pollHistory = (catchUp = false) => {
+    if (reloading || (!catchUp && (S.loading || S.searching || S.query || S.prompt !== null || S.help))) return;
+    void reloadAsync(null, true, { incremental: true });
+  };
+  background = createBackground({ reload: pollHistory, reloadMs: profile.reloadMs, poll: EMBED ? pollChats : null,
+    working: () => {
+      const now = Date.now();
+      for (const x of E.sessions.values()) if (x.working || chatWorking(x, now)) return true;
+      return false;
+    },
+    git: EMBED ? () => { if (active && E.git && embedLayout().GW) { const cwd = gitCwd(); if (cwd) gitInfo(cwd, true); } } : null });
   let inputReady = false;
   hubInput = createInput({ onFlush: (tokens) => { if (active && inputReady) dispatchInput(tokens); } });
   process.stdin.on('data', (buf) => {
     if (!active) return;
     const tokens = hubInput.feed(buf);
     if (inputReady) dispatchInput(tokens);
-    else if (EMBED) for (const token of tokens) consumeTermReply(token);
+    else for (const token of tokens) {
+      if (token === '\x1b[I' || token === '\x1b[O') background.focus(token === '\x1b[I');
+      else if (EMBED) consumeTermReply(token);
+    }
   });
   enter();
   const cached = provider.isCodex ? null : hist.projectsFromCache();
@@ -2426,16 +2477,10 @@ async function run() {
   if (SIDEBAR || EMBED) {
     S.open = S.projects[0] && S.projects[0].key;
     restoreState();
-    if (SIDEBAR) setInterval(refreshLive, 2000);
+    if (SIDEBAR) setInterval(refreshLive, 2000).unref();
   }
   process.stdout.on('resize', EMBED ? embedResize : () => { invalidate(); render(); });
-  if (EMBED) setInterval(pollChats, 400);
-  if (EMBED) setInterval(() => { if (active && E.git && embedLayout().GW) scheduleRender(); }, 4000); // el panel de git se refresca solo
-  const pollHistory = () => {
-    if (S.loading || reloading || S.searching || S.query || S.prompt !== null || S.help) return;
-    void reloadAsync(null, true, { incremental: true });
-  };
-  setInterval(pollHistory, profile.reloadMs);
+  background.start();
   inputReady = true;
   cachePaint = warm;
   if (nestedTmux) flash(EMBED ? T.tmuxNested : T.tmuxNestedFull);
@@ -2846,6 +2891,7 @@ else {
     readSession, buildProject, scan, scanAsync, finishScan, sortProjects, projectDirs,
     view, flatList, computeView, computeFlatList, qsItems, replaceProjects, invalidateView, embedLive, toggleArchive, archived, spinTick, scheduleRender, termRow, stripBlock, targets, offerShortcut, uninstallAll, commandName, suggestCommand, parseTermReplies, sixelOn, SNIP, MARK_A, MARK_B, toggleProject, cacheLoad, selNorm,
     decodePNG, decodeImage, scaleBox, fitSize, halfBlocks, collectImages, extractImages,
+    pruneGallery, IMG, PREV, GITC, BRANCH, STATS,
     onMouse, dragPanel, panelLimits, embedLayout, sessTag, editBuf, normalizeKeys, stripJsonc, wtCtrlV, openExternal, listDrives, fbNames, fbOpen, fbRows, sidebarMouse, toggleTheme, gitBranch, imageMarkerAt, codexMarkerOffset, shownSession, linkChats, findImageByNumber: images.findImageByNumber,
   };
 }

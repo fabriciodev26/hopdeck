@@ -1793,3 +1793,160 @@ test('Claude watcher debounces changes, prioritizes a dirty cold file, and close
   scanner.closeWatcher();
   assert.equal(closed, 1);
 });
+
+test('image worker preserves PNG/JPEG pixels, half blocks and Sixel, including fallback', async (t) => {
+  const { createImageWorker } = require('../lib/image-worker'), { encodeSixel } = require('../lib/sixel');
+  const png = makePNG(4, 2, (x, y) => [x * 60, y * 200, 99, 110]);
+  const jpeg = require('jpeg-js').encode({ width: 4, height: 2, data: Buffer.alloc(32, 150) }, 85).data;
+  const worker = createImageWorker(), fallback = createImageWorker({ makeWorker() { throw new Error('Worker unavailable'); } });
+  t.after(() => Promise.all([worker.close(), fallback.close()]));
+  for (const bytes of [png, jpeg]) {
+    const img = { data: bytes.toString('base64') }, expected = hd.decodeImage(img);
+    for (const pool of [worker, fallback]) {
+      const result = await pool.request({ img, layout: { maxW: 4, maxH: 2 } });
+      assert.deepEqual(result.decoded, expected);
+      const rgb = hd.scaleBox(expected.rgba, 4, 2, 4, 2);
+      assert.deepEqual(result.display, hd.halfBlocks(rgb, 4, 2));
+      const { decoded } = result;
+      const sixel = await pool.request({ decoded, layout: { maxW: 4, maxH: 2, cw: 1, ch: 1 } });
+      assert.equal(sixel.display, encodeSixel(rgb, 4, 2));
+      assert.deepEqual(sixel.decoded, expected);
+      if (pool === worker) assert.equal(decoded.rgba.byteLength, 0);
+    }
+  }
+});
+
+test('PNG decoder bounds inflation by the declared scanline size', () => {
+  const png = makePNG(16, 16, () => [255, 0, 0, 255]);
+  png.writeUInt32BE(1, 16); // los datos descomprimidos siguen conteniendo las 16 columnas
+  assert.throws(() => hd.decodePNG(png), { code: 'ERR_BUFFER_TOO_LARGE' });
+});
+
+test('image worker drops stale running and queued results and continues serving current requests', async (t) => {
+  const { createImageWorker } = require('../lib/image-worker');
+  const pool = createImageWorker(); t.after(() => pool.close());
+  const img = { data: makePNG(2, 2, () => [255, 0, 0, 255]).toString('base64') };
+  let current = true;
+  const first = pool.request({ img }, () => current), queued = pool.request({ img }, () => current);
+  current = false;
+  assert.deepEqual(await Promise.all([first, queued]), [null, null]);
+  assert.deepEqual((await pool.request({ img })).decoded, hd.decodeImage(img));
+});
+
+test('LRU bounds entries and bytes, promotes hits and accounts for replacements', () => {
+  const { LRU } = require('../lib/lru');
+  const cache = new LRU(2, 10);
+  cache.set('a', 1, 4); cache.set('b', 2, 4);
+  assert.equal(cache.get('a'), 1);
+  cache.set('c', 3, 4);
+  assert.equal(cache.get('b'), undefined);
+  cache.set('a', 4, 8);
+  assert.equal(cache.get('c'), undefined);
+  assert.equal(cache.bytes, 8);
+  cache.set('a', 5, 11);
+  assert.equal(cache.size, 0);
+  assert.equal(cache.bytes, 0);
+  cache.set('a', 1); cache.set('b', 2, 6); cache.weigh('a', 6);
+  assert.equal(cache.get('a'), undefined, 'weighing an older pending entry preserves the access order');
+  assert.equal(cache.bytes, 6);
+});
+
+test('hub caches enforce their entry bounds and IMG enforces its byte budget', () => {
+  for (const [name, limit] of Object.entries({ IMG: 3, PREV: 200, GITC: 32, BRANCH: 256, STATS: 12 })) {
+    const cache = hd[name], keys = Array.from({ length: limit + 1 }, () => Symbol(name));
+    for (const key of keys) cache.set(key, name);
+    assert.equal(cache.size, limit, name);
+    assert.equal(cache.get(keys[0]), undefined, name);
+    assert.equal(cache.get(keys.at(-1)), name);
+    for (const key of keys) cache.delete(key);
+  }
+  const a = Symbol(), b = Symbol();
+  hd.IMG.set(a, 'a', 80 * 1024 * 1024); hd.IMG.set(b, 'b', 80 * 1024 * 1024);
+  assert.equal(hd.IMG.get(a), undefined);
+  assert.equal(hd.IMG.bytes, 80 * 1024 * 1024);
+  hd.IMG.delete(b);
+});
+
+test('gallery prunes both decoded and rendered entries outside current ±2', () => {
+  const entries = Array.from({ length: 10 }, (_, i) => [i, {}]);
+  const g = { i: 4, dec: new Map(entries), cache: new Map(entries) };
+  hd.pruneGallery(g);
+  assert.deepEqual([...g.dec.keys()], [2, 3, 4, 5, 6]);
+  assert.deepEqual([...g.cache.keys()], [2, 3, 4, 5, 6]);
+  g.i = 9; hd.pruneGallery(g);
+  assert.equal(g.dec.size + g.cache.size, 0);
+});
+
+test('background intervals default to focused, catch up once, and slow idle chat polling only when unfocused', () => {
+  const { createBackground } = require('../lib/background');
+  const intervals = new Map(), timeouts = new Map(), calls = [];
+  let busy = false;
+  const timer = (timers) => (fn, ms) => { const id = { unref() {} }; timers.set(id, { fn, ms }); return id; };
+  const ticks = () => [...intervals.values()].forEach(({ fn }) => fn());
+  const pollMs = () => [...timeouts.values()].map(({ ms }) => ms);
+  const bg = createBackground({ reload: () => calls.push('reload'), git: () => calls.push('git'), poll: () => calls.push('poll'),
+    working: () => busy, reloadMs: 20000, interval: timer(intervals), timeout: timer(timeouts),
+    cancelInterval: (id) => intervals.delete(id), cancelTimeout: (id) => timeouts.delete(id) });
+  bg.start();
+  assert.deepEqual([...intervals.values()].map(({ ms }) => ms), [20000, 4000]);
+  assert.deepEqual(pollMs(), [400]);
+  ticks(); ticks();
+  assert.deepEqual(calls.splice(0), ['reload', 'git', 'reload', 'git']);
+  bg.focus(false); ticks(); ticks();
+  assert.deepEqual(pollMs(), [1000]);
+  const [id, { fn }] = timeouts.entries().next().value;
+  timeouts.delete(id); fn();
+  assert.deepEqual(calls.splice(0), ['poll']);
+  busy = true; bg.update(); assert.deepEqual(pollMs(), [400]);
+  bg.focus(true); bg.focus(true);
+  assert.deepEqual(calls, ['reload', 'git']);
+  bg.close(); assert.equal(intervals.size + timeouts.size, 0);
+});
+
+test('git refresh backs off on unchanged worktree files, then refreshes on change or after 60 s', async () => {
+  const { refreshGit } = require('../lib/git');
+  const cwd = path.join(root, 'git-backoff'), gitdir = path.join(root, 'worktree-metadata');
+  fs.mkdirSync(cwd); fs.mkdirSync(gitdir); fs.writeFileSync(path.join(cwd, '.git'), 'gitdir: ../worktree-metadata\n');
+  let now = 0, reads = 0;
+  const options = { now: () => now, read: async () => ++reads };
+  const first = await refreshGit(cwd, undefined, options);
+  now = 59999;
+  assert.equal(await refreshGit(cwd, first, options), first);
+  now = 60000;
+  const forced = await refreshGit(cwd, first, options);
+  assert.equal(forced.data, 2);
+  fs.writeFileSync(path.join(gitdir, 'HEAD'), 'ref: refs/heads/main\n');
+  assert.equal((await refreshGit(cwd, forced, options)).data, 3);
+});
+
+test('mouse motion coalesces per frame and preserves press, wheel and release order', () => {
+  const { coalesceMouse } = require('../lib/background');
+  const calls = [], frames = [], motion = [];
+  const mouse = coalesceMouse((b, x, _, type, moved) => { calls.push([b, x, type]); if (moved) motion.push(x); }, (fn, ms) => {
+    assert.equal(ms, 16); frames.push(fn); return {};
+  });
+  mouse(0, 1, 1, 'M'); mouse(32, 2, 1, 'M'); mouse(32, 3, 1, 'M');
+  mouse(0, 3, 1, 'm'); mouse(35, 4, 1, 'M'); mouse(35, 5, 1, 'M'); mouse(64, 5, 1, 'M');
+  assert.deepEqual(calls, [[0, 1, 'M']]);
+  frames.shift()();
+  assert.deepEqual(calls, [[0, 1, 'M'], [32, 3, 'M'], [0, 3, 'm']]);
+  frames.shift()();
+  assert.deepEqual(calls.slice(3), [[35, 5, 'M'], [64, 5, 'M']]);
+  assert.equal(frames.length, 0);
+  mouse(0, 1, 1, 'M'); mouse(32, 2, 1, 'M'); mouse(32, 1, 1, 'M'); mouse(0, 1, 1, 'm');
+  frames.shift()();
+  assert.deepEqual(calls.slice(-3), [[0, 1, 'M'], [32, 1, 'M'], [0, 1, 'm']]);
+  assert.deepEqual(motion, [3, 5, 1], 'coalescing retains that a drag moved away and back');
+});
+
+test('deep search uses cached lengths and asynchronously stats only unknown paths', async () => {
+  const { deepSearch, MAX_SIZE } = require('../lib/deepsearch');
+  const known = path.join(root, 'deep-known'), unknown = path.join(root, 'deep-unknown');
+  fs.writeFileSync(known, 'needle'); fs.writeFileSync(unknown, 'needle');
+  const hits = [], stats = [];
+  const { done } = deepSearch([{ file: known, size: 6 }, unknown, { file: 'oversized', size: MAX_SIZE + 1 }],
+    'needle', (file) => hits.push(file), { threads: 1, stat: async (file) => { stats.push(file); return fs.promises.stat(file); } });
+  await done;
+  assert.deepEqual(stats, [unknown]);
+  assert.deepEqual(hits.sort(), [known, unknown]);
+});
