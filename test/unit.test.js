@@ -495,7 +495,8 @@ test('finishScan: carpetas recientes y chats vivos sin historial aparecen en la 
   hd.E.sessions.set('new-1', { cwd: viva, sid: null, t0: Date.now(), title: 'Nueva' });
   try {
     const names = hd.finishScan([]).map((p) => p.cwd);
-    assert.ok(names.includes(carpeta), 'carpeta reciente sin historial');
+    // Las carpetas recientes se muestran con su ruta real (en el CI de Windows, %TEMP% usa un nombre corto como RUNNER~1).
+    assert.ok(names.includes(fs.realpathSync.native(carpeta)), 'carpeta reciente sin historial');
     assert.ok(names.includes(viva), 'carpeta con un chat vivo');
     assert.ok(!names.includes(path.join(d, 'borrada')), 'una carpeta que ya no existe no se lista');
   } finally { hd.E.sessions.clear(); hd.CFG.recent = []; }
