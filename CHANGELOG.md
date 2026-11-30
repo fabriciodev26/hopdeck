@@ -2,6 +2,8 @@
 
 ## Sin publicar
 
+## 1.8.0
+
 ### Nuevo
 - La fila del título del chat añade `COST ≈$12.40`: el coste estimado de la conversación a precio de API, calculado con el modelo de cada mensaje y con la caché de lectura y de escritura (5 min y 1 h) y el modo rápido. Es un equivalente, no lo que pagas con una suscripción. Si hay mensajes de un modelo sin precio conocido sale `≥`, y si ninguno lo tiene el campo no aparece.
 - La misma fila muestra `5H 23% │ 7D 91%`: lo usado de los límites de tu plan (ventana de 5 horas y semanal), en verde, ámbar desde el 70 % y rojo desde el 90 %. Claude Code solo da ese dato a su línea de estado, así que se activa con el script [`docs/claude-statusline.js`](docs/claude-statusline.js), que además enseña el coste y los límites dentro del chat y guarda los límites (solo porcentajes y horas de reinicio) en `~/.hopdeck-limits.json`. No salen si el dato lleva más de 15 minutos sin actualizarse o la ventana ya se reinició.
