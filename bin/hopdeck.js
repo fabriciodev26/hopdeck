@@ -23,6 +23,7 @@ const { showWelcome } = require('../lib/welcome');
 const { rgbTo256, TRUE, NOCOL, LIGHT, setTheme, isLight, fg, bg, R, C, cw, strW, fit, clean } = require('../lib/style');
 const mascot = require('../lib/mascot');
 const stats = require('../lib/stats');
+const limits = require('../lib/limits');
 const { samePath, baseName, tidy, home, shortPath, fold, queryWords, matchWords, fuzzy, fuzzyWords, wrapText } = require('../lib/text');
 const hist = require('../lib/history');
 const { CONFIG_DIR, CACHE_FILE, textOf, isType, cacheLoad, cacheSave, readSession, decodeDir, projectDirs, buildProject, beginScan, endScan } = hist;
@@ -1677,29 +1678,35 @@ function chatStats(file) {
   return e.sum;
 }
 
+/** Verde por debajo del 70 %, ámbar desde el 70 % y rojo desde el 90 %. */
+const limitColor = (p) => (p >= 90 ? C.bad : p >= 70 ? C.warn : C.ok);
+
 /**
- * Campos de las estadísticas, de más a menos importante: se muestran los que quepan, siempre en este orden: MSGS │ TOK │ COST │ TOOLS │ modelo.
+ * Campos de las estadísticas, de más a menos importante: se muestran los que quepan, siempre en este orden: MSGS │ TOK │ COST │ 5H │ 7D │ TOOLS │ modelo.
  * COST es el equivalente a precio de API de los tokens de la conversación (≈), o un mínimo (≥) si hay mensajes de modelos sin precio conocido.
+ * 5H y 7D son lo usado de los límites del plan (ventana de 5 horas y semanal); salen solo si la línea de estado de Claude Code los guardó hace poco.
  */
-function statFields(sum) {
+function statFields(sum, lim = null) {
   if (sum === undefined) return [];
   if (sum === null) return [{ t: '…', c: C.dim, o: 0 }];
   return [
     { t: 'MSGS ' + sum.msgs, c: C.accent, o: 0 },
     sum.tok ? { t: 'TOK ' + stats.fmtNum(sum.tok), c: C.ok, o: 1 } : null,
     sum.usd != null ? { t: 'COST ' + (sum.usdPartial ? '≥' : '≈') + stats.fmtUsd(sum.usd), c: C.text, o: 2 } : null,
-    sum.model ? { t: stats.modelShort(sum.model), c: C.brand + C.bold, o: 4 } : null,
-    sum.tools ? { t: 'TOOLS ' + sum.tools, c: C.warn, o: 3 } : null,
+    lim && lim.five ? { t: '5H ' + limits.fmtPct(lim.five.pct), c: limitColor(lim.five.pct), o: 3 } : null,
+    lim && lim.week ? { t: '7D ' + limits.fmtPct(lim.week.pct), c: limitColor(lim.week.pct), o: 4 } : null,
+    sum.model ? { t: stats.modelShort(sum.model), c: C.brand + C.bold, o: 6 } : null,
+    sum.tools ? { t: 'TOOLS ' + sum.tools, c: C.warn, o: 5 } : null,
   ].filter(Boolean);
 }
 
-/** Título del panel del chat: proyecto › conversación  ⎇ rama, y a la derecha MSGS │ TOK │ COST │ TOOLS │ modelo (los que quepan). */
+/** Título del panel del chat: proyecto › conversación  ⎇ rama, y a la derecha MSGS │ TOK │ COST │ 5H │ 7D │ TOOLS │ modelo (los que quepan). */
 function headerRow(sh, width, sum) {
   if (!sh) return ' '.repeat(width);
   const left = [[' ' + sh.project, C.accent + C.bold], [' › ' + sh.title, C.text], [sh.branch ? '   ⎇ ' + sh.branch : '', C.dim]];
   const leftW = left.reduce((a, [t]) => a + strW(t), 0), budget = width - Math.min(leftW, Math.floor(width * 0.5)) - 1; // el título puede acortarse, pero no desaparecer
   const chosen = []; let used = 0;
-  for (const f of statFields(sum)) { const w = strW(f.t) + (chosen.length ? 3 : 0); if (used + w > budget) break; chosen.push(f); used += w; } // en orden de importancia
+  for (const f of statFields(sum, limits.readLimits())) { const w = strW(f.t) + (chosen.length ? 3 : 0); if (used + w > budget) break; chosen.push(f); used += w; } // en orden de importancia
   if (!chosen.length) return fit(left, width);
   chosen.sort((a, b) => a.o - b.o);
   const right = [];

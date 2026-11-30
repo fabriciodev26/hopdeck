@@ -1023,6 +1023,60 @@ test('estadísticas: mensajes, tokens, herramientas y modelo de una conversació
   assert.deepEqual(['claude-opus-4-5-20251101', 'claude-sonnet-5-5', 'claude-haiku-4', 'otro-modelo'].map(stats.modelShort), ['opus', 'sonnet', 'haiku', 'otro-modelo']);
 });
 
+test('límites del plan: el archivo de la línea de estado solo vale si es reciente, está bien formado y la ventana no se ha reiniciado', () => {
+  const { parseLimits, readLimits, forgetLimits, fmtPct, MAX_AGE_S } = require('../lib/limits');
+  const now = 1_800_000_000;
+  const file = (extra = {}) => JSON.stringify({ v: 1, t: now - 30, five_hour: { used_percentage: 23.4, resets_at: now + 3600 }, seven_day: { used_percentage: 91, resets_at: now + 86400 }, ...extra });
+  assert.deepEqual(parseLimits(file(), now), { five: { pct: 23.4, resets: now + 3600 }, week: { pct: 91, resets: now + 86400 } });
+  assert.deepEqual(parseLimits(file({ seven_day: undefined }), now), { five: { pct: 23.4, resets: now + 3600 }, week: null }, 'una sola ventana también vale');
+  assert.equal(parseLimits(file({ five_hour: undefined, seven_day: undefined }), now), null, 'sin ventanas no hay nada que mostrar');
+  assert.deepEqual(parseLimits(file({ five_hour: { used_percentage: 23.4, resets_at: now - 1 } }), now).five, null, 'una ventana que ya se reinició se descarta');
+  assert.equal(parseLimits(file({ five_hour: { used_percentage: 23.4, resets_at: now - 1 }, seven_day: undefined }), now), null);
+  assert.equal(parseLimits(file({ t: now - MAX_AGE_S - 1 }), now), null, 'un archivo parado más de 15 minutos no se muestra');
+  assert.ok(parseLimits(file({ t: now - MAX_AGE_S }), now), 'justo en el límite todavía vale');
+  assert.equal(parseLimits(file({ t: now + 7200 }), now), null, 'una fecha del futuro (reloj raro) no vale');
+  assert.equal(parseLimits(file({ v: 2 }), now), null, 'otra versión del formato');
+  assert.equal(parseLimits('no es json', now), null); assert.equal(parseLimits('null', now), null); assert.equal(parseLimits('', now), null);
+  assert.equal(parseLimits(file({ five_hour: { used_percentage: '23', resets_at: now + 5 }, seven_day: { used_percentage: null } }), now), null, 'solo números');
+  assert.equal(parseLimits(file({ five_hour: { used_percentage: 250, resets_at: now + 5 }, seven_day: undefined }), now).five.pct, 100, 'se acota a 0–100');
+  assert.deepEqual(parseLimits(file({ five_hour: { used_percentage: 12 }, seven_day: undefined }), now).five, { pct: 12, resets: null }, 'sin hora de reinicio se muestra igualmente');
+  assert.deepEqual([0, 23.4, 23.5, 99.6, 100].map(fmtPct), ['0%', '23%', '24%', '100%', '100%']);
+  // la lectura repetida usa la memoria unos segundos y vuelve a leer después
+  forgetLimits(); let reads = 0; const read = () => { reads++; return file(); };
+  assert.ok(readLimits({ file: '/x', now: now * 1000, read })); readLimits({ file: '/x', now: now * 1000 + 4000, read }); assert.equal(reads, 1, 'dentro de 5 s no se vuelve a leer');
+  readLimits({ file: '/x', now: now * 1000 + 6000, read }); assert.equal(reads, 2, 'pasados 5 s sí');
+  assert.equal(readLimits({ file: '/otro', now: now * 1000 + 6000, read: () => { throw new Error('ENOENT'); } }), null, 'sin archivo no hay datos ni error');
+  forgetLimits();
+});
+
+test('línea de estado de Claude Code: guarda los límites de forma privada y atómica, y Hopdeck entiende lo que escribe', () => {
+  const sl = require('../docs/claude-statusline'); const { parseLimits } = require('../lib/limits');
+  const d = tmp('hopdeck-limits-'); const file = path.join(d, 'limits.json'); const now = 1_800_000_000;
+  const input = { cost: { total_cost_usd: 34.17 }, rate_limits: { five_hour: { used_percentage: 23.4, resets_at: now + 11520 }, seven_day: { used_percentage: 91, resets_at: now + 4 * 86400 } } };
+  assert.equal(sl.save(input, now, file), true);
+  assert.deepEqual(parseLimits(fs.readFileSync(file, 'utf8'), now), { five: { pct: 23.4, resets: now + 11520 }, week: { pct: 91, resets: now + 4 * 86400 } }, 'ida y vuelta entre el script y Hopdeck');
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'solo para el usuario');
+  assert.deepEqual(fs.readdirSync(d), ['limits.json'], 'no deja temporales');
+  const antes = fs.readFileSync(file, 'utf8');
+  assert.equal(sl.save({ cost: { total_cost_usd: 1 } }, now + 60, file), false, 'sin datos de límites no se escribe nada (no pisa el último dato bueno)');
+  assert.equal(sl.save({ rate_limits: { five_hour: { used_percentage: 'x' } } }, now + 60, file), false);
+  assert.equal(fs.readFileSync(file, 'utf8'), antes);
+  assert.equal(sl.save({ rate_limits: { seven_day: { used_percentage: 5, resets_at: now + 900 } } }, now + 60, file), true, 'con una sola ventana, guarda esa');
+  assert.deepEqual(parseLimits(fs.readFileSync(file, 'utf8'), now + 60), { five: null, week: { pct: 5, resets: now + 900 } });
+  assert.equal(sl.save(input, now, path.join(d, 'no', 'existe', 'limits.json')), false, 'una carpeta que no existe no rompe la línea de estado');
+  // lo que se ve en la barra, sin colores
+  const plain = (t) => t.replace(/\x1b\[[0-9;]*m/g, '');
+  assert.equal(plain(sl.render(input, now)), 'sesión ≈$34 │ 5h 23% ↻3h12m │ sem 91% ↻4d');
+  assert.equal(plain(sl.render({ cost: { total_cost_usd: 0.5 } }, now)), 'sesión ≈$0.50 │ límites: sin datos aún');
+  assert.equal(plain(sl.render({ rate_limits: { five_hour: { used_percentage: 5, resets_at: now + 600 } } }, now)), '5h 5% ↻10m');
+  assert.deepEqual([sl.left(now + 42 * 60, now), sl.left(now + 3 * 3600 + 12 * 60, now), sl.left(now + 4 * 86400, now), sl.left(now - 5, now)], ['42m', '3h12m', '4d', '1m']);
+  // ejecutado como lo hace Claude Code: JSON por stdin, la línea por stdout, y con basura no imprime nada ni falla
+  const run = (stdin) => require('child_process').spawnSync(process.execPath, [path.join(__dirname, '..', 'docs', 'claude-statusline.js')], { input: stdin, encoding: 'utf8', env: { ...process.env, HOPDECK_LIMITS: path.join(d, 'run.json') } });
+  const ok = run(JSON.stringify({ cost: { total_cost_usd: 2 }, rate_limits: { five_hour: { used_percentage: 50, resets_at: Math.floor(Date.now() / 1000) + 600 } } }));
+  assert.equal(ok.status, 0); assert.match(plain(ok.stdout), /^sesión ≈\$2\.00 │ 5h 50% ↻1?\dm\n$/); assert.ok(fs.existsSync(path.join(d, 'run.json')));
+  const bad = run('no es json'); assert.equal(bad.status, 0); assert.equal(bad.stdout, '');
+});
+
 test('estadísticas: el coste estimado usa el precio de cada modelo, la caché de 5 min y de 1 h, el modo rápido y no inventa lo que no conoce', async () => {
   const stats = require('../lib/stats'); const pricing = require('../lib/pricing'); const d = tmp('hopdeck-cost-'); const f = path.join(d, 's.jsonl');
   const asst = (id, model, usage) => JSON.stringify({ parentUuid: null, isSidechain: false, message: { model, id, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage }, type: 'assistant' });
