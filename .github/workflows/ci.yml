@@ -100,7 +100,7 @@ jobs:
           HOPDECK_BENCH_TIMEOUT_MS: '60000'
           BENCH_OS: ${{ matrix.os }}
         run: node scripts/ci-bench.js --quick --out bench-results.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bench-${{ matrix.os }}
           path: bench-results.json
