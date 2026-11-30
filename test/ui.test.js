@@ -569,6 +569,54 @@ test('estadísticas: la fila del título muestra MSGS │ TOK │ TOOLS │ mode
   } finally { await estrecho.close(); }
 });
 
+test('estadísticas: con un modelo de precio conocido la fila del título añade COST ≈ entre TOK y TOOLS, y ≥ si falta algún mensaje por valorar', opts, async () => {
+  const root = tmp('hopdeck-ui-cost-');
+  const fx = makeFixture(root, [{ name: 'alpha', sessions: [
+    // (1200×4 + 300×20 + 2 000 000×4×0,05) / 1e6 = 0,41 $ con Opus 5.5
+    { id: 'e1', first: 'primer mensaje', ai: 'Sesión uno', assistant: 'hecho', usage: { input_tokens: 1200, output_tokens: 300, cache_read_input_tokens: 2000000 }, model: 'claude-opus-5-5', tools: 2, ageH: 1 },
+    { id: 'e2', first: 'otro mensaje', ai: 'Sesión dos', assistant: 'hecho', usage: { input_tokens: 10, output_tokens: 10 }, model: 'claude-opus-4-5-20251101', ageH: 2 },
+  ] }]);
+  const arriba = (h) => h.lines()[0].slice(37);
+  const h = launchHub({ root, fx, cwd: fx.cwds.alpha, cols: 140 });
+  try {
+    await h.waitFor(/Sesión dos/, 'lista');
+    const uno = h.find('Sesión uno'); h.mouse(35, 5, uno.y);
+    await h.waitFor(/COST/, 'coste en la vista previa', 8000);
+    assert.match(arriba(h), /MSGS 2 │ TOK 2M │ COST ≈\$0\.41 │ TOOLS 2 │ opus/, 'entre los tokens y las herramientas');
+    const dos = h.find('Sesión dos'); h.mouse(35, 5, dos.y);
+    await h.waitFor(/MSGS 2.*TOK 20/, 'otra conversación', 8000);
+    assert.doesNotMatch(arriba(h), /COST/, 'un modelo sin precio conocido no inventa un coste');
+  } finally { await h.close(); }
+});
+
+test('estadísticas: 5H y 7D salen junto a COST si la línea de estado de Claude Code guardó los límites hace poco, y no salen si el dato es viejo', opts, async () => {
+  const root = tmp('hopdeck-ui-limits-');
+  const fx = makeFixture(root, [{ name: 'alpha', sessions: [
+    { id: 'e1', first: 'primer mensaje', ai: 'Sesión uno', assistant: 'hecho', usage: { input_tokens: 1200, output_tokens: 300, cache_read_input_tokens: 2000000 }, model: 'claude-opus-5-5', tools: 2, ageH: 1 },
+    { id: 'e2', first: 'otro mensaje', ai: 'Sesión dos', ageH: 2 },
+  ] }]);
+  const now = Math.floor(Date.now() / 1000), limits = path.join(root, 'limits.json');
+  const write = (t) => fs.writeFileSync(limits, JSON.stringify({ v: 1, t, five_hour: { used_percentage: 23.4, resets_at: now + 3600 }, seven_day: { used_percentage: 91, resets_at: now + 86400 } }));
+  const arriba = (h) => h.lines()[0].slice(37);
+  write(now);
+  const h = launchHub({ root, fx, cwd: fx.cwds.alpha, cols: 160, env: { HOPDECK_LIMITS: limits } });
+  try {
+    await h.waitFor(/Sesión dos/, 'lista');
+    h.mouse(35, 5, h.find('Sesión uno').y);
+    await h.waitFor(/COST/, 'estadísticas', 8000);
+    assert.match(arriba(h), /MSGS 2 │ TOK 2M │ COST ≈\$0\.41 │ 5H 23% │ 7D 91% │ TOOLS 2 │ opus/, 'tras el coste y antes de las herramientas');
+  } finally { await h.close(); }
+  write(now - 3600); // el último aviso de la línea de estado es de hace una hora: ninguna sesión lo está renovando
+  const viejo = launchHub({ root, fx, cwd: fx.cwds.alpha, cols: 160, env: { HOPDECK_LIMITS: limits } });
+  try {
+    await viejo.waitFor(/Sesión dos/, 'lista con datos viejos');
+    viejo.mouse(35, 5, viejo.find('Sesión uno').y);
+    await viejo.waitFor(/COST/, 'estadísticas', 8000);
+    assert.doesNotMatch(arriba(viejo), /5H|7D/, 'un dato viejo no se muestra');
+    assert.match(arriba(viejo), /COST ≈\$0\.41 │ TOOLS 2/, 'el resto sigue igual');
+  } finally { await viejo.close(); }
+});
+
 // ───────────── barra inferior ─────────────
 test('barra inferior: [tecla] descripción, cambia con el foco y resume proyectos y chats a la derecha', opts, async () => {
   const root = tmp('hopdeck-ui-barra-');

@@ -91,7 +91,7 @@ function launchHub({ root, fx, env: extra = {}, home = null, cwd = null, cols = 
   const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') || 'PATH';
   const env = {
     ...cleanHopdeckEnv(), [pathKey]: bin + path.delimiter + process.env[pathKey],
-    CLAUDE_CONFIG_DIR: fx.cfg, HOPDECK_CONFIG: path.join(root, 'cfg.json'), HOPDECK_CACHE: path.join(root, 'cache.json'),
+    CLAUDE_CONFIG_DIR: fx.cfg, HOPDECK_CONFIG: path.join(root, 'cfg.json'), HOPDECK_CACHE: path.join(root, 'cache.json'), HOPDECK_LIMITS: path.join(root, 'no-limits.json'), // sin límites del plan, aunque la persona que prueba tenga la línea de estado de Claude Code escribiendo los suyos
     WT_SESSION: '', HOPDECK_NOPROMPT: '1', HOPDECK_LANG: 'es', HOPDECK_EMBED: '1', HOPDECK_THEME: 'dark', COLORTERM: 'truecolor', ...extra,
   };
   if (home) { env.HOME = home; env.USERPROFILE = home; }

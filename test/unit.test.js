@@ -1008,11 +1008,11 @@ test('estadísticas: mensajes, tokens, herramientas y modelo de una conversació
   fs.writeFileSync(f, base.join('\n') + '\n');
   const st = stats.newState(); await stats.update(st, f);
   let r = stats.summary(st);
-  assert.deepEqual(r, { msgs: 4, tok: 1160 + 3, tools: 3, model: 'claude-opus-4-5-20251101' }, 'usuario (2) + mensajes de Claude (2); tokens: el mayor valor de cada mensaje; el aviso interno y el subagente no cuentan');
+  assert.deepEqual(r, { msgs: 4, tok: 1160 + 3, tools: 3, model: 'claude-opus-4-5-20251101', usd: null, usdPartial: false }, 'usuario (2) + mensajes de Claude (2); tokens: el mayor valor de cada mensaje; el aviso interno y el subagente no cuentan');
   const antes = st.pos;
   fs.appendFileSync(f, asst('m3', [tool('t4')], { input_tokens: 7, output_tokens: 3 }, 'claude-sonnet-5-5') + '\n' + user('otra'));  // la última línea aún sin terminar
   await stats.update(st, f); r = stats.summary(st);
-  assert.deepEqual(r, { msgs: 5, tok: 1163 + 10, tools: 4, model: 'claude-sonnet-5-5' }, 'suma solo lo nuevo; la línea incompleta espera');
+  assert.deepEqual(r, { msgs: 5, tok: 1163 + 10, tools: 4, model: 'claude-sonnet-5-5', usd: (7 * 2 + 3 * 10) / 1e6, usdPartial: true }, 'suma solo lo nuevo; la línea incompleta espera; el coste solo cuenta el modelo con precio y avisa de que es parcial');
   assert.ok(st.pos > antes);
   fs.appendFileSync(f, '\n'); await stats.update(st, f);
   assert.equal(stats.summary(st).msgs, 6, 'al completarse la línea, cuenta');
@@ -1021,6 +1021,90 @@ test('estadísticas: mensajes, tokens, herramientas y modelo de una conversació
 
   assert.deepEqual([999, 1000, 1234, 45200, 206900000, 3.2e9].map(stats.fmtNum), ['999', '1K', '1.2K', '45.2K', '206.9M', '3.2B']);
   assert.deepEqual(['claude-opus-4-5-20251101', 'claude-sonnet-5-5', 'claude-haiku-4', 'otro-modelo'].map(stats.modelShort), ['opus', 'sonnet', 'haiku', 'otro-modelo']);
+});
+
+test('límites del plan: el archivo de la línea de estado solo vale si es reciente, está bien formado y la ventana no se ha reiniciado', () => {
+  const { parseLimits, readLimits, forgetLimits, fmtPct, MAX_AGE_S } = require('../lib/limits');
+  const now = 1_800_000_000;
+  const file = (extra = {}) => JSON.stringify({ v: 1, t: now - 30, five_hour: { used_percentage: 23.4, resets_at: now + 3600 }, seven_day: { used_percentage: 91, resets_at: now + 86400 }, ...extra });
+  assert.deepEqual(parseLimits(file(), now), { five: { pct: 23.4, resets: now + 3600 }, week: { pct: 91, resets: now + 86400 } });
+  assert.deepEqual(parseLimits(file({ seven_day: undefined }), now), { five: { pct: 23.4, resets: now + 3600 }, week: null }, 'una sola ventana también vale');
+  assert.equal(parseLimits(file({ five_hour: undefined, seven_day: undefined }), now), null, 'sin ventanas no hay nada que mostrar');
+  assert.deepEqual(parseLimits(file({ five_hour: { used_percentage: 23.4, resets_at: now - 1 } }), now).five, null, 'una ventana que ya se reinició se descarta');
+  assert.equal(parseLimits(file({ five_hour: { used_percentage: 23.4, resets_at: now - 1 }, seven_day: undefined }), now), null);
+  assert.equal(parseLimits(file({ t: now - MAX_AGE_S - 1 }), now), null, 'un archivo parado más de 15 minutos no se muestra');
+  assert.ok(parseLimits(file({ t: now - MAX_AGE_S }), now), 'justo en el límite todavía vale');
+  assert.equal(parseLimits(file({ t: now + 7200 }), now), null, 'una fecha del futuro (reloj raro) no vale');
+  assert.equal(parseLimits(file({ v: 2 }), now), null, 'otra versión del formato');
+  assert.equal(parseLimits('no es json', now), null); assert.equal(parseLimits('null', now), null); assert.equal(parseLimits('', now), null);
+  assert.equal(parseLimits(file({ five_hour: { used_percentage: '23', resets_at: now + 5 }, seven_day: { used_percentage: null } }), now), null, 'solo números');
+  assert.equal(parseLimits(file({ five_hour: { used_percentage: 250, resets_at: now + 5 }, seven_day: undefined }), now).five.pct, 100, 'se acota a 0–100');
+  assert.deepEqual(parseLimits(file({ five_hour: { used_percentage: 12 }, seven_day: undefined }), now).five, { pct: 12, resets: null }, 'sin hora de reinicio se muestra igualmente');
+  assert.deepEqual([0, 23.4, 23.5, 99.6, 100].map(fmtPct), ['0%', '23%', '24%', '100%', '100%']);
+  // la lectura repetida usa la memoria unos segundos y vuelve a leer después
+  forgetLimits(); let reads = 0; const read = () => { reads++; return file(); };
+  assert.ok(readLimits({ file: '/x', now: now * 1000, read })); readLimits({ file: '/x', now: now * 1000 + 4000, read }); assert.equal(reads, 1, 'dentro de 5 s no se vuelve a leer');
+  readLimits({ file: '/x', now: now * 1000 + 6000, read }); assert.equal(reads, 2, 'pasados 5 s sí');
+  assert.equal(readLimits({ file: '/otro', now: now * 1000 + 6000, read: () => { throw new Error('ENOENT'); } }), null, 'sin archivo no hay datos ni error');
+  forgetLimits();
+});
+
+test('línea de estado de Claude Code: guarda los límites de forma privada y atómica, y Hopdeck entiende lo que escribe', () => {
+  const sl = require('../docs/claude-statusline'); const { parseLimits } = require('../lib/limits');
+  const d = tmp('hopdeck-limits-'); const file = path.join(d, 'limits.json'); const now = 1_800_000_000;
+  const input = { cost: { total_cost_usd: 34.17 }, rate_limits: { five_hour: { used_percentage: 23.4, resets_at: now + 11520 }, seven_day: { used_percentage: 91, resets_at: now + 4 * 86400 } } };
+  assert.equal(sl.save(input, now, file), true);
+  assert.deepEqual(parseLimits(fs.readFileSync(file, 'utf8'), now), { five: { pct: 23.4, resets: now + 11520 }, week: { pct: 91, resets: now + 4 * 86400 } }, 'ida y vuelta entre el script y Hopdeck');
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'solo para el usuario');
+  assert.deepEqual(fs.readdirSync(d), ['limits.json'], 'no deja temporales');
+  const antes = fs.readFileSync(file, 'utf8');
+  assert.equal(sl.save({ cost: { total_cost_usd: 1 } }, now + 60, file), false, 'sin datos de límites no se escribe nada (no pisa el último dato bueno)');
+  assert.equal(sl.save({ rate_limits: { five_hour: { used_percentage: 'x' } } }, now + 60, file), false);
+  assert.equal(fs.readFileSync(file, 'utf8'), antes);
+  assert.equal(sl.save({ rate_limits: { seven_day: { used_percentage: 5, resets_at: now + 900 } } }, now + 60, file), true, 'con una sola ventana, guarda esa');
+  assert.deepEqual(parseLimits(fs.readFileSync(file, 'utf8'), now + 60), { five: null, week: { pct: 5, resets: now + 900 } });
+  assert.equal(sl.save(input, now, path.join(d, 'no', 'existe', 'limits.json')), false, 'una carpeta que no existe no rompe la línea de estado');
+  // lo que se ve en la barra, sin colores
+  const plain = (t) => t.replace(/\x1b\[[0-9;]*m/g, '');
+  assert.equal(plain(sl.render(input, now)), 'sesión ≈$34 │ 5h 23% ↻3h12m │ sem 91% ↻4d');
+  assert.equal(plain(sl.render({ cost: { total_cost_usd: 0.5 } }, now)), 'sesión ≈$0.50 │ límites: sin datos aún');
+  assert.equal(plain(sl.render({ rate_limits: { five_hour: { used_percentage: 5, resets_at: now + 600 } } }, now)), '5h 5% ↻10m');
+  assert.deepEqual([sl.left(now + 42 * 60, now), sl.left(now + 3 * 3600 + 12 * 60, now), sl.left(now + 4 * 86400, now), sl.left(now - 5, now)], ['42m', '3h12m', '4d', '1m']);
+  // ejecutado como lo hace Claude Code: JSON por stdin, la línea por stdout, y con basura no imprime nada ni falla
+  const run = (stdin) => require('child_process').spawnSync(process.execPath, [path.join(__dirname, '..', 'docs', 'claude-statusline.js')], { input: stdin, encoding: 'utf8', env: { ...process.env, HOPDECK_LIMITS: path.join(d, 'run.json') } });
+  const ok = run(JSON.stringify({ cost: { total_cost_usd: 2 }, rate_limits: { five_hour: { used_percentage: 50, resets_at: Math.floor(Date.now() / 1000) + 600 } } }));
+  assert.equal(ok.status, 0); assert.match(plain(ok.stdout), /^sesión ≈\$2\.00 │ 5h 50% ↻1?\dm\n$/); assert.ok(fs.existsSync(path.join(d, 'run.json')));
+  const bad = run('no es json'); assert.equal(bad.status, 0); assert.equal(bad.stdout, '');
+});
+
+test('estadísticas: el coste estimado usa el precio de cada modelo, la caché de 5 min y de 1 h, el modo rápido y no inventa lo que no conoce', async () => {
+  const stats = require('../lib/stats'); const pricing = require('../lib/pricing'); const d = tmp('hopdeck-cost-'); const f = path.join(d, 's.jsonl');
+  const asst = (id, model, usage) => JSON.stringify({ parentUuid: null, isSidechain: false, message: { model, id, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage }, type: 'assistant' });
+  const usd = async (lines) => { fs.writeFileSync(f, lines.join('\n') + '\n'); const st = stats.newState(); await stats.update(st, f); return stats.summary(st); };
+  const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-12, a + ' ≠ ' + b);
+  // Opus 5.5: entrada 4 $, salida 20 $, lectura de caché 0,05× la entrada, escritura de 5 min 1,25×
+  let r = await usd([asst('a', 'claude-opus-5-5', { input_tokens: 1000, output_tokens: 500, cache_creation_input_tokens: 2000, cache_read_input_tokens: 10000 })]);
+  near(r.usd, (1000 * 4 + 500 * 20 + 2000 * 4 * 1.25 + 10000 * 4 * 0.05) / 1e6); assert.equal(r.usdPartial, false);
+  // la escritura de 1 h cuesta el doble de la entrada; solo esa parte
+  r = await usd([asst('a', 'claude-opus-5-5', { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 3000, cache_creation: { ephemeral_5m_input_tokens: 2000, ephemeral_1h_input_tokens: 1000 } })]);
+  near(r.usd, (2000 * 4 * 1.25 + 1000 * 4 * 2) / 1e6);
+  // una lectura de caché de Fable 5.2 cuesta 0,025× y la de un modelo sin multiplicador propio, 0,1×
+  near((await usd([asst('a', 'claude-fable-5-2', { cache_read_input_tokens: 1e6 })])).usd, 8 * 0.025);
+  near((await usd([asst('a', 'claude-opus-4-8', { cache_read_input_tokens: 1e6 })])).usd, 5 * 0.1);
+  // el mismo mensaje en varias líneas cuenta una vez (el mayor uso), con la fecha en el identificador del modelo
+  r = await usd([asst('a', 'claude-sonnet-4-6-20260101', { input_tokens: 100, output_tokens: 10 }), asst('a', 'claude-sonnet-4-6-20260101', { input_tokens: 100, output_tokens: 90 })]);
+  near(r.usd, (100 * 3 + 90 * 15) / 1e6);
+  // modo rápido: el doble
+  near((await usd([asst('a', 'claude-opus-5-5', { output_tokens: 1000, speed: 'fast' })])).usd, 2 * 1000 * 20 / 1e6);
+  // Haiku 5.5 cobra más cuando la entrada de un mensaje pasa de 100 000 tokens
+  near((await usd([asst('a', 'claude-haiku-5-5', { input_tokens: 100000, output_tokens: 1000 })])).usd, (100000 * 0.1 + 1000 * 0.5) / 1e6);
+  near((await usd([asst('a', 'claude-haiku-5-5', { input_tokens: 100001, output_tokens: 1000 })])).usd, (100001 * 0.5 + 1000 * 2.5) / 1e6);
+  // un modelo sin precio no se valora; mezclado con uno valorado, el total es parcial; <synthetic> y mensajes sin tokens no cuentan como sin precio
+  r = await usd([asst('a', 'modelo-nuevo', { input_tokens: 5, output_tokens: 5 })]); assert.equal(r.usd, null); assert.equal(r.usdPartial, false);
+  r = await usd([asst('a', 'modelo-nuevo', { input_tokens: 5 }), asst('b', 'claude-opus-5-5', { output_tokens: 10 }), asst('c', '<synthetic>', {})]);
+  near(r.usd, 10 * 20 / 1e6); assert.equal(r.usdPartial, true);
+  assert.equal(pricing.cost('modelo-nuevo', { i: 1, o: 1, cc: 0, c1: 0, cr: 0 }), null);
+  assert.deepEqual([0.026, 9.994, 87.4, 999.4, 1234, 25000].map(stats.fmtUsd), ['$0.03', '$9.99', '$87', '$999', '$1.2K', '$25K']);
 });
 
 test('mascota: se dibuja a cualquier tamaño con medios bloques, deja transparente el fondo, y "hopdeck mascot" la imprime', () => {
