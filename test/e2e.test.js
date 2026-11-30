@@ -5,7 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { tmp, makeFixture, makePNG } = require('./helpers');
+const { tmp, makeFixture, makePNG, cleanHopdeckEnv, launchHub } = require('./helpers');
 
 let pty, Terminal;
 try { pty = require('@lydell/node-pty'); Terminal = require('@xterm/headless').Terminal; } catch { /* sin dependencias nativas */ }
@@ -28,11 +28,11 @@ test('hub embebido: salto rápido, chat en el panel derecho, foco y salida', { s
   // En Windows la variable se llama "Path": añadir otra "PATH" haría que ganara la original y no se viera el claude falso.
   const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') || 'PATH';
   const env = {
-    ...process.env, [pathKey]: bin + path.delimiter + process.env[pathKey],
+    ...cleanHopdeckEnv(), [pathKey]: bin + path.delimiter + process.env[pathKey],
     CLAUDE_CONFIG_DIR: fx.cfg, HOPDECK_CONFIG: path.join(root, 'cfg.json'), HOPDECK_CACHE: path.join(root, 'cache.json'),
     HOPDECK_NOPROMPT: '1', HOPDECK_LANG: 'es', HOPDECK_EMBED: '1', HOPDECK_THEME: 'dark', COLORTERM: 'truecolor', NO_COLOR: '',
   };
-  delete env.HOPDECK_INSIDE; delete env.TMUX; delete env.NO_COLOR;
+  delete env.TMUX; delete env.NO_COLOR;
 
   const term = new Terminal({ cols: COLS, rows: ROWS, allowProposedApi: true });
   const p = pty.spawn(process.execPath, [path.join(__dirname, '..', 'bin', 'hopdeck.js')], { name: 'xterm-256color', cols: COLS, rows: ROWS, cwd: root, env });
@@ -92,5 +92,28 @@ test('hub embebido: salto rápido, chat en el panel derecho, foco y salida', { s
     assert.ok(exited, 'el hub termina con q');
   } finally {
     try { p.kill(); } catch { /* */ }
+  }
+});
+
+
+test('Windows embedded Claude forwards one argument containing spaces through a cmd shim', { skip: process.platform !== 'win32', timeout: 45000 }, async (t) => {
+  const root = tmp('hopdeck-cmd-');
+  const fx = makeFixture(root, [{ name: 'alpha', sessions: [{ id: 'e1', first: 'test', ai: 'Sesión cmd' }] }]);
+  const bin = path.join(root, 'dir con (espacios) & más'); fs.mkdirSync(bin);
+  const fake = path.join(__dirname, 'fixtures', 'fake-claude.js');
+  fs.writeFileSync(path.join(bin, 'claude.cmd'), `@echo off\r\n"${process.execPath}" "${fake}" %*\r\n`);
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') || 'PATH';
+  const h = launchHub({ root, fx, fakeProvider: false, args: ['--model', 'has spaces'], env: {
+    [pathKey]: bin + path.delimiter + process.env[pathKey], FAKE_JSON_ARGS: '1',
+  } });
+  if (!h) return t.skip('node-pty/xterm unavailable');
+  try {
+    await h.waitFor(/alpha/, 'project list');
+    h.write('\x10'); await h.waitFor(/⌕/, 'quick switch');
+    h.write('cmd'); await h.waitFor(/Sesión cmd/, 'session match'); h.write('\r');
+    await h.waitFor(/args=\["--resume","e1","--model","has spaces"\]/, 'exact Claude arguments');
+  } finally {
+    h.write('\x1bOP'); await h.sleep(150); h.write('q');
+    await h.close();
   }
 });

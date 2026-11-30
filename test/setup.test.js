@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const cp = require('child_process');
-const { tmp } = require('./helpers');
+const { tmp, cleanHopdeckEnv } = require('./helpers');
 const setup = require('../lib/provider-setup');
 const { T } = require('../lib/i18n');
 
@@ -160,7 +160,7 @@ test('provider setup: saved provider is used by bare Hopdeck and explicit select
   const check = (value, selected = '') => {
     fs.writeFileSync(file, JSON.stringify({ defaultProvider: value }));
     const r = cp.spawnSync(process.execPath, ['-e', 'process.stdout.write(require("./lib/provider").id)'], {
-      cwd: path.join(__dirname, '..'), encoding: 'utf8', env: { ...process.env, HOPDECK_CONFIG: file, HOPDECK_PROVIDER: selected },
+      cwd: path.join(__dirname, '..'), encoding: 'utf8', env: { ...cleanHopdeckEnv(), HOPDECK_CONFIG: file, HOPDECK_PROVIDER: selected },
     }); assert.equal(r.status, 0, r.stderr); return r.stdout;
   };
   assert.equal(check('codex'), 'codex'); assert.equal(check('codex', 'claude'), 'claude'); assert.equal(check('invalid'), 'claude');

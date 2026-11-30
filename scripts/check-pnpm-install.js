@@ -7,7 +7,7 @@ const os = require('os');
 const path = require('path');
 const cp = require('child_process');
 const { createRequire } = require('module');
-const { makeFixture } = require('../test/helpers');
+const { makeFixture, cleanHopdeckEnv } = require('../test/helpers');
 
 const worker = process.argv[2] === '--verify';
 let cli = worker ? null : path.resolve(process.argv[2] || '');
@@ -19,13 +19,13 @@ const root = worker ? path.resolve(process.argv[4]) : fs.realpathSync(fs.mkdtemp
 const work = path.join(root, 'work'), home = path.join(root, 'pnpm');
 if (!worker) { fs.mkdirSync(work); fs.mkdirSync(home); }
 const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === 'path') || 'PATH';
-const env = { ...process.env, PNPM_HOME: home, XDG_CONFIG_HOME: path.join(root, 'config'),
+const env = { ...cleanHopdeckEnv(), PNPM_HOME: home, XDG_CONFIG_HOME: path.join(root, 'config'),
   npm_config_userconfig: path.join(root, 'empty.npmrc'), npm_config_store_dir: path.join(root, 'store'),
   npm_config_cache_dir: path.join(root, 'cache'), npm_config_state_dir: path.join(root, 'state'),
   npm_config_update_notifier: 'false', CI: 'true',
   [pathKey]: [home, path.join(home, 'bin'), process.env[pathKey]].join(path.delimiter) };
 fs.writeFileSync(env.npm_config_userconfig, '');
-for (const key of ['HOPDECK_PROVIDER', 'HOPDECK_INSIDE', 'HOPDECK_SKIP', 'TMUX']) delete env[key];
+delete env.TMUX;
 function pnpm(args) {
   const result = cp.spawnSync(process.execPath, [cli, ...args], { cwd: work, env, encoding: 'utf8', windowsHide: true, timeout: 180000, maxBuffer: 16 * 1024 * 1024 });
   if (result.error || result.status !== 0) throw new Error(`pnpm ${args[0]} failed: ${result.error?.message || result.stdout + result.stderr}`);

@@ -12,6 +12,7 @@ npm-debug.log*
 # Pruebas y cobertura
 coverage/
 .nyc_output/
+bench-results.json
 
 # Variables de entorno y secretos
 .env

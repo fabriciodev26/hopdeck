@@ -10,28 +10,47 @@ const os = require('os');
 const path = require('path');
 const cp = require('child_process');
 const readline = require('readline');
+const { StringDecoder } = require('string_decoder');
 let provider;
 try { provider = require('../lib/provider'); }
 catch (err) { if (require.main !== module) throw err; console.error(err.message); process.exit(2); }
-const codexHistory = require('../lib/codex-history');
+const codexHistory = () => require('../lib/codex-history');
+const closeCodexHistory = () => { if (provider.isCodex) codexHistory().close(); };
 const providerSetup = require('../lib/provider-setup');
 
 const { LANG, T } = require('../lib/i18n');
 const { showWelcome } = require('../lib/welcome');
-const { TRUE, NOCOL, LIGHT, setTheme, isLight, fg, bg, R, C, cw, strW, fit, clean } = require('../lib/style');
+const { rgbTo256, TRUE, NOCOL, LIGHT, setTheme, isLight, fg, bg, R, C, cw, strW, fit, clean } = require('../lib/style');
 const mascot = require('../lib/mascot');
 const stats = require('../lib/stats');
-const { baseName, tidy, home, shortPath, fold, queryWords, matchWords, fuzzy, wrapText } = require('../lib/text');
+const { samePath, baseName, tidy, home, shortPath, fold, queryWords, matchWords, fuzzy, fuzzyWords, wrapText } = require('../lib/text');
 const hist = require('../lib/history');
 const { CONFIG_DIR, CACHE_FILE, textOf, isType, cacheLoad, cacheSave, readSession, decodeDir, projectDirs, buildProject, beginScan, endScan } = hist;
 const images = require('../lib/images');
-const { urlAt, openUrl } = require('../lib/links');
-const { encodeSixel } = require('../lib/sixel');
+const { urlAt, openUrl, spawnOpener } = require('../lib/links');
+const { LRU } = require('../lib/lru');
+const { createImageWorker } = require('../lib/image-worker');
+const imageWorker = createImageWorker();
 const gitlib = require('../lib/git');
 const deepsearch = require('../lib/deepsearch');
+const { createBackground, coalesceMouse } = require('../lib/background');
 const { collectImages, decodePNG, decodeImage, scaleBox, fitSize, halfBlocks } = images;
 const { parseKeys, KEYMAP, printable, editBuf, normalizeKeys, isCopyKey } = require('../lib/keys');
 const { stripJsonc, wtCtrlV, wtSettingsFile } = require('../lib/windows-terminal');
+
+const { cmdLine } = require('../lib/winshell');
+const { writeJsonAtomic, readJsonSafe, backupCorrupt } = require('../lib/atomic');
+const { readConfig } = require('../lib/config');
+const { readText, writeText } = require('../lib/textfile');
+const { isWSL } = require('../lib/wsl');
+const { copyText } = require('../lib/clipboard');
+const { createInput, PASTE, END } = require('../lib/input');
+const { escapeTmux, parseTmuxVersion, canUseTmux, tmuxMode, tmuxSession } = require('../lib/tmux');
+
+const profile = require('../lib/profile');
+profile.mark('moduleLoaded');
+const historyScanner = hist.createProjectScanner({ reloadMs: profile.reloadMs });
+const historyAbort = new AbortController();
 
 let VERSION = '0.0.0';
 try { VERSION = require('../package.json').version; } catch { /* sin package.json */ }
@@ -39,8 +58,22 @@ const WIN = process.platform === 'win32';
 // Preferencias propias: proyectos fijados/ocultos, ancho del panel, ratón.
 const CFG_FILE = process.env.HOPDECK_CONFIG || provider.configFile;
 const CFG = { pinned: [], hidden: [], archived: [], sidebar: 0, mouse: true, notify: true, last: null };
-const saveCfg = () => { try { fs.writeFileSync(CFG_FILE, JSON.stringify(CFG, null, 2), { mode: 0o600 }); } catch { /* solo lectura */ } };
-try { Object.assign(CFG, JSON.parse(fs.readFileSync(CFG_FILE, 'utf8'))); } catch { /* primera vez */ }
+function loadCfg(file, defaults, read = readJsonSafe) {
+  let backedUp = false;
+  const { value, status } = read(file, (raw) => { try { backupCorrupt(file, raw); backedUp = true; } catch { /* solo lectura */ } });
+  if (status === 'ok') Object.assign(defaults, value);
+  return status !== 'corrupt' || backedUp;
+}
+const canSaveCfg = loadCfg(CFG_FILE, CFG, readConfig);
+const archived = new Set(CFG.archived);
+function toggleArchive(id) {
+  const i = CFG.archived.indexOf(id);
+  if (i >= 0) CFG.archived.splice(i, 1); else CFG.archived.push(id);
+  archived.clear(); for (const sid of CFG.archived) archived.add(sid);
+  invalidateView();
+  return i < 0;
+}
+const saveCfg = () => { if (canSaveCfg) try { writeJsonAtomic(CFG_FILE, CFG, { space: 2 }); } catch { /* solo lectura */ } };
 
 // ───────────────────────── i18n ─────────────────────────
 
@@ -51,25 +84,31 @@ function sortProjects(list) {
   return list.sort((a, b) => (b.pinned - a.pinned) || (b.isCwd - a.isCwd) || (b.mtime - a.mtime));
 }
 
+function realFolder(dir) { try { return fs.realpathSync.native(dir); } catch { return dir; } }
+const sameFolder = (a, b) => samePath(realFolder(a), realFolder(b));
+
 function finishScan(projects) {
-  if (!provider.isCodex) endScan();
   if (provider.isCodex) for (const p of projects) for (const s of p.sessions) s.title = CFG.titles?.[s.id] || s.title;
-  const cur = process.cwd();
-  const have = (d) => projects.some((p) => p.cwd === d);
+  const cur = realFolder(process.cwd()), paths = new Map();
+  const real = (d) => { if (!paths.has(d)) paths.set(d, realFolder(d)); return paths.get(d); };
+  const have = (d) => projects.some((p) => samePath(real(p.cwd), real(d)));
   if (!have(cur)) projects.push({ key: '__cwd', cwd: cur, name: baseName(cur), sessions: [], mtime: Date.now() });
   // carpetas abiertas desde el selector y chats vivos que aún no tienen historial: se muestran igualmente
   for (const x of Array.isArray(CFG.recent) ? CFG.recent : []) {
-    if (x && x.dir && !have(x.dir) && fs.existsSync(x.dir)) projects.push({ key: '__recent:' + x.dir, cwd: x.dir, name: baseName(x.dir), sessions: [], mtime: x.t || 0 });
+    if (!x || typeof x.dir !== 'string' || !x.dir || !fs.existsSync(x.dir)) continue;
+    const d = real(x.dir);
+    if (!have(d)) projects.push({ key: '__recent:' + d, cwd: d, name: baseName(d), sessions: [], mtime: x.t || 0 });
   }
   for (const x of E.sessions.values()) if (!have(x.cwd)) projects.push({ key: '__live:' + x.cwd, cwd: x.cwd, name: baseName(x.cwd), sessions: [], mtime: Date.now() });
   linkChats(projects);
   for (const p of projects) {
-    p.isCwd = p.cwd === cur;
+    p.isCwd = samePath(real(p.cwd), cur);
     p.pinned = CFG.pinned.includes(p.cwd) ? 1 : 0;
     p.hidden = CFG.hidden.includes(p.cwd) && !p.isCwd;
     p.isCwd = p.isCwd ? 1 : 0;
   }
-  return sortProjects(projects);
+  sortProjects(projects); profile.scanEnd(projects);
+  return projects;
 }
 
 /** Un chat nuevo ya escribió su historial: se enlaza con su archivo para que la lista lo muestre como la conversación real. */
@@ -92,11 +131,11 @@ function toggleProject(p, field) {
   const i = list.indexOf(p.cwd);
   if (i >= 0) list.splice(i, 1); else list.push(p.cwd);
   p[field] = field === 'pinned' ? (i < 0 ? 1 : 0) : i < 0;
-  saveCfg(); sortProjects(S.projects);
+  saveCfg(); sortProjects(S.projects); invalidateView();
 }
 
 // Se llama en cada dibujo; en WSL leer un archivo de /mnt/c cuesta unos 4 ms, así que el resultado se guarda unos segundos.
-const BRANCH = new Map();
+const BRANCH = new LRU(256);
 function gitBranch(cwd) {
   const now = Date.now(), hit = BRANCH.get(cwd);
   if (hit && now - hit.t < 3000) return hit.v;
@@ -111,21 +150,19 @@ function gitBranch(cwd) {
 }
 
 function scan() {
-  if (provider.isCodex) return finishScan(codexHistory.scanSync());
+  profile.mark('scanStart');
+  if (provider.isCodex) return finishScan(codexHistory().scanSync());
   beginScan();
-  return finishScan(projectDirs().map(buildProject).filter(Boolean));
+  const projects = projectDirs().map(buildProject).filter(Boolean);
+  endScan();
+  return finishScan(projects);
 }
 
 /** Igual que scan() pero cede el control al bucle de eventos para poder animar el loader. */
-async function scanAsync(onProgress) {
-  if (provider.isCodex) return finishScan(await codexHistory.scanProjectsAsync(onProgress));
-  const dirs = projectDirs(); const projects = [];
-  beginScan();
-  for (let i = 0; i < dirs.length; i++) {
-    const p = buildProject(dirs[i]); if (p) projects.push(p);
-    if (i % 3 === 2) { if (onProgress) onProgress(i + 1, dirs.length); await new Promise((r) => setImmediate(r)); }
-  }
-  return finishScan(projects);
+async function scanAsync(onProgress, full = false) {
+  profile.mark('scanStart');
+  if (provider.isCodex) return finishScan(await codexHistory().scanProjectsAsync(onProgress));
+  return finishScan(await historyScanner.scanProjectsAsync({ onProgress, full, signal: historyAbort.signal }));
 }
 
 function ago(ms) {
@@ -140,31 +177,55 @@ function ago(ms) {
 
 // ───────────────────────── estado ─────────────────────────
 const S = { auto: false, qpos: 0, pc: 0, fb: null, confirmMk: null, confirmClose: null, more: new Set(), qs: null, promptKind: 'folder', renameTarget: null, deep: false, deepHits: null, showHidden: false, prompt: null, help: false, loading: false, projects: [], pi: 0, si: 0, focus: 0, query: '', searching: false, poff: 0, soff: 0, flash: '', c: 0, coff: 0, open: null, live: new Set(), liveKey: '' };
+let viewMemo, flatMemo, qsView;
+// Las referencias y los valores simples se comparan al leer; las mutaciones in situ se invalidan aquí.
+const qsMemo = new Map();
+function invalidateView() { viewMemo = flatMemo = qsView = null; qsMemo.clear(); }
+// Los dos buscadores usan el mismo texto normalizado.
+const searchText = (p, s) => s._f ?? (s._f = fold(p.name + ' ' + s.title + ' ' + s.first));
+function replaceProjects(projects) {
+  const prev = new Map();
+  for (const p of S.projects) for (const s of p.sessions) if (s._f !== undefined) prev.set(s.id, { p, s });
+  if (prev.size) for (const p of projects) for (const s of p.sessions) {
+    const old = prev.get(s.id);
+    if (old && old.s.mtime === s.mtime && old.p.name === p.name && old.s.title === s.title && old.s.first === s.first) s._f = old.s._f;
+  }
+  S.projects = projects; invalidateView();
+}
 const SIDEBAR = process.argv.includes('--sidebar');
 let EMBED = false; // vista dividida con terminal embebido (Windows / sin tmux)
 const E = { sessions: new Map(), shown: null, focus: 'left', pend: null, deps: null, mouse: CFG.mouse !== false, hideSide: false, git: !!CFG.git, note: null, sel: null, gallery: null, hover: null, sixelDetected: false, cell: { w: 10, h: 20 }, sixelKey: null, sixelAt: 0, sixelStale: false, sixelRetry: null };
 const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-let spinT = null, frameN = 0, reloading = false;
-const needsSpin = () => S.loading || (E.gallery && (E.gallery.loading || E.gallery.pending)) || (E.hover && E.hover.g.pending) || [...E.sessions.values()].some((x) => x.working || (!x.ready && x === E.sessions.get(E.shown)));
-function ensureSpin() {
-  if (spinT) return;
-  spinT = setInterval(() => {
-    if (!needsSpin()) { clearInterval(spinT); spinT = null; if (active) render(); return; }
-    frameN++; if (active) render();
-  }, 90);
+let spinT = null, frameN = 0, reloading = false, scanLoading = false, cachePaint = false, spinVisible = false;
+function needsSpin() {
+  if (scanLoading || S.loading || (E.gallery && (E.gallery.loading || E.gallery.pending)) || E.hover?.g.pending || E.sessions.get(E.shown)?.ready === false) return true;
+  for (const x of E.sessions.values()) if (x.working) return true;
+  return false;
 }
+function spinTick(drawing = active, visible = !EMBED || spinVisible) {
+  if (!needsSpin()) { clearInterval(spinT); spinT = null; return; }
+  frameN++;
+  if (drawing && visible) scheduleRender();
+}
+function ensureSpin() { if (!spinT) spinT = setInterval(spinTick, 90); }
 const spin = () => SPIN[frameN % SPIN.length];
 
-/** Recarga la lista sin congelar la pantalla; `after` restaura la selección. */
-async function reloadAsync(after, silent) {
+/** Recarga la lista conservando la selección; `after` aplica cambios del llamador. */
+async function reloadAsync(after, silent, { incremental = false, startup = false } = {}) {
   if (reloading) return;
-  reloading = true; if (!silent) { S.loading = true; ensureSpin(); if (active) render(); }
+  const started = profile.now();
+  reloading = true; if (!silent && !scanLoading) { scanLoading = true; ensureSpin(); if (active) render(); }
   deepPrev = null;
-  try { S.projects = await scanAsync(); }
+  try {
+    const projects = await scanAsync(undefined, !incremental);
+    const restore = selectionRestore();
+    replaceProjects(projects); restore();
+  }
   catch (err) { S.flash = String(err.message).split('\n')[0]; }
-  finally { reloading = false; if (!silent) S.loading = false; }
+  finally { reloading = false; scanLoading = false; }
   if (after) after();
   if (active) render();
+  if (profile.enabled && !startup) profile.duration('reload', started);
 }
 
 const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
@@ -173,13 +234,20 @@ const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
 const sessTag = (s) => (s.parts ? '↻' + s.parts : s.dup ? '#' + s.id.slice(0, 4) : '');
 
 function view() {
+  if (viewMemo && viewMemo.projects === S.projects && viewMemo.query === S.query && viewMemo.hidden === S.showHidden && viewMemo.hits === S.deepHits) return viewMemo.result;
+  const result = computeView();
+  viewMemo = { projects: S.projects, query: S.query, hidden: S.showHidden, hits: S.deepHits, result };
+  return result;
+}
+
+function computeView() {
   // La búsqueda son palabras sueltas, sin importar el orden, mayúsculas ni acentos: «vistas roles» encuentra «Roles y vistas».
   // Cada conversación se compara con proyecto + título + primer mensaje; el proyecto entero sale si lo que se busca está en su nombre o ruta.
   const ws = queryWords(S.query);
   const base = S.projects.filter((p) => S.showHidden || !p.hidden);
-  const vis = (x) => S.showHidden || !CFG.archived.includes(x.id);
+  const vis = (x) => S.showHidden || !archived.has(x.id);
   if (!ws.length) return base.map((p) => ({ p, ss: p.sessions.filter(vis) }));
-  const hitS = (p, x) => matchWords(ws, x._f || (x._f = fold(p.name + ' ' + x.title + ' ' + x.first))) || !!(S.deepHits && S.deepHits.has(x.id));
+  const hitS = (p, x) => matchWords(ws, searchText(p, x)) || !!(S.deepHits && S.deepHits.has(x.id));
   const out = [];
   for (const p of base) {
     const hit = matchWords(ws, p._f || (p._f = fold(p.name + ' ' + p.cwd)));
@@ -209,7 +277,8 @@ function queryChanged() {
     const list = (deepPrev && q.startsWith(deepPrev.q) ? all.filter((x) => deepPrev.hits.has(x.id)) : all).filter((x) => x.file);
     const idOf = new Map(list.map((x) => [x.file, x.id]));
     S.deepHits = hits; // se va llenando: los aciertos aparecen en la lista según se encuentran
-    const job = deepsearch.deepSearch(list.map((x) => x.file), q, (file) => { if (tok !== deepTok) return; hits.add(idOf.get(file)); if (active) scheduleRender(); });
+    const files = cacheLoad().files;
+    const job = deepsearch.deepSearch(list.map((x) => ({ file: x.file, size: files[x.file]?.z })), q, (file) => { if (tok !== deepTok) return; hits.add(idOf.get(file)); invalidateView(); if (active) scheduleRender(); });
     deepJob = job;
     job.done.then(() => { if (tok === deepTok) { deepPrev = { q, hits }; S.loading = false; deepJob = null; if (active) render(); } });
   }, 250);
@@ -244,7 +313,7 @@ function frame(cols, rows) {
   // cabeceras
   const hl = S.focus === 0 ? C.accent + C.bold : C.dim;
   const hr = S.focus === 1 ? C.accent + C.bold : C.dim;
-  lines.push(B('│') + fit([[' ' + T.projects, hl], ['  ' + V.length, C.dim], [S.loading ? '  ' + spin() : '', C.accent]], lw) + B('│') +
+  lines.push(B('│') + fit([[' ' + T.projects, hl], ['  ' + V.length, C.dim], [(scanLoading || S.loading) ? '  ' + spin() : '', C.accent]], lw) + B('│') +
     fit([[' ' + T.sessions, hr], [cur ? ' · ' + cur.p.name : '', C.dim]], rw) + B('│'));
   lines.push(B('├' + '─'.repeat(lw) + '┼' + '─'.repeat(rw) + '┤'));
 
@@ -329,14 +398,23 @@ function frame(cols, rows) {
 // ───────────────────────── utilidades de interfaz ─────────────────────────
 // ───────────────────────── modo panel lateral (tmux) ─────────────────────────
 const LIMIT = 8; // sesiones visibles por proyecto antes de "mostrar N más…"
-function flatList() {
+function flatList(embed = EMBED) {
+  const projects = view();
+  if (flatMemo && flatMemo.projects === projects && flatMemo.open === S.open && flatMemo.embed === embed &&
+      flatMemo.more === S.more && flatMemo.size === S.more.size) return flatMemo.result;
+  const result = computeFlatList(projects, embed);
+  flatMemo = { projects, open: S.open, embed, more: S.more, size: S.more.size, result };
+  return result;
+}
+
+function computeFlatList(projects, embed = EMBED) {
   const q = S.query.trim(); const out = [];
-  for (const { p, ss } of view()) {
+  for (const { p, ss } of projects) {
     const open = p.key === S.open || (!!q && ss.length < p.sessions.length);
     out.push({ t: 'p', p, open });
     if (open) {
       out.push({ t: 'n', p });
-      if (EMBED) for (const [key, x] of E.sessions) if (!x.sid && x.cwd === p.cwd) out.push({ t: 'l', p, key, x }); // chat nuevo aún sin historial
+      if (embed) for (const [key, x] of E.sessions) if (!x.sid && x.cwd === p.cwd) out.push({ t: 'l', p, key, x }); // chat nuevo aún sin historial
       const lim = q || S.more.has(p.key) ? ss.length : LIMIT;
       for (const s of ss.slice(0, lim)) out.push({ t: 's', p, s });
       if (ss.length > lim) out.push({ t: 'm', p, n: ss.length - lim });
@@ -396,9 +474,14 @@ function frameTree(W, H) {
   S.coff = scroll(S.coff, S.c, bodyH);
   const lines = [];
   const searchOn = !S.fb && !S.qs && S.prompt === null && !S.help && (S.searching || !!S.query.trim()); // hay una búsqueda en marcha
-  const head = [[' » ', C.brand], ['Hop', C.brand + C.bold], ['deck', C.text + C.bold], [' ' + provider.label, C.dim], ['  ' + S.projects.length, C.dim], [S.loading && !searchOn ? '  ' + spin() : '', C.accent], ...liveSummary()];
+  const head = [[' » ', C.brand], ['Hop', C.brand + C.bold], ['deck', C.text + C.bold], [' ' + provider.label, C.dim], ['  ' + S.projects.length, C.dim], [(scanLoading || S.loading) && !searchOn ? '  ' + spin() : '', C.accent], ...liveSummary()];
   // «⌕ / buscar» siempre a la vista, arriba a la derecha (sin la palabra si el título y los chats abiertos ya ocupan el sitio)
-  const headW = head.reduce((a, [t]) => a + strW(t), 0), longHint = ' ⌕ / ' + T.k.find + ' ', hint = headW + strW(longHint) <= W ? longHint : headW + 5 <= W ? ' ⌕ / ' : '';
+  const headW = head.reduce((a, [t]) => a + strW(t), 0);
+  if (EMBED && !searchOn && !(S.fb && !S.qs)) {
+    const spinner = head.findIndex(([t]) => t.startsWith('  ' + spin()));
+    if (spinner >= 0 && head.slice(0, spinner).reduce((n, [t]) => n + strW(t), 0) + 3 <= (headW > W ? W - 1 : W)) spinVisible = true;
+  }
+  const longHint = ' ⌕ / ' + T.k.find + ' ', hint = headW + strW(longHint) <= W ? longHint : headW + 5 <= W ? ' ⌕ / ' : '';
   lines.push(searchOn
     // el cuadro de búsqueda ocupa el lugar del título, arriba, donde se mira primero
     ? fit([[' ⌕ ', C.accent], ...withCursor(S.query, S.searching ? S.qpos : [...S.query].length, S.searching), [S.query ? '' : ' ' + T.searchPh, C.dim]], W)
@@ -441,6 +524,7 @@ function frameTree(W, H) {
     if (S.help) { const t = T.help[r]; lines.push(fit([[t ? ' ' + t : '', r === 0 ? C.accent + C.bold : C.dim]], W)); continue; }
     const e = L[S.coff + r];
     if (!e && searchOn && !L.length && r <= 2) { // búsqueda sin resultados: se dice, y se explica qué hacer
+      if (EMBED && r === 2 && S.loading && (S.deep || S.auto)) spinVisible = true;
       const msg = r === 0 ? [[' ' + T.noRes(S.query.trim()), C.warn]]
         : r === 2 ? [[' ' + ((S.deep || S.auto) ? (S.loading ? spin() + ' ' + T.searchingContent : '') : T.tryContent), C.dim]] : [];
       lines.push(fit(msg, W)); continue;
@@ -462,13 +546,15 @@ function frameTree(W, H) {
       lines.push(fit([mark, ['      ', ''], [T.more(e.n), sel ? C.text : C.dim]], W, base));
     } else if (e.t === 'l') {
       const [mk, mc] = chatMark(e.key);
+      if (EMBED && mk === spin() + ' ' && W >= 20) spinVisible = true;
       lines.push(fit([mark, ['    ', ''], [mk, mc], [T.newChat + ' …', sel ? C.text + C.bold : C.text]], W - 13, base) +
         fit([[''.padEnd(6), ''], [ago(e.x.t0).padStart(6), C.dim], [' ', '']], 13, base));
     } else if (e.t === 'n') {
       lines.push(fit([mark, ['    ＋ ', C.accent], [T.newChat, sel ? C.accent + C.bold : C.accent]], W, base));
     } else {
       const [mk, mc] = chatMark(e.s.id);
-      const arch = CFG.archived.includes(e.s.id), tag = sessTag(e.s);
+      if (EMBED && mk === spin() + ' ' && W >= 20) spinVisible = true;
+      const arch = archived.has(e.s.id), tag = sessTag(e.s);
       const ts = sel ? C.text + C.bold : arch ? C.dim : C.text, inTxt = qWords.length && !matchWords(qWords, fold(e.s.title)); // ⌕: coincide por el proyecto, el primer mensaje o el contenido
       lines.push(fit([mark, ['    ', ''], [mk, mc], ...hl(e.s.title, sq0, ts), ...(inTxt ? [[' ⌕', C.dim]] : [])], W - 13, base) +
         fit([[tag.padEnd(6), C.accent], [ago(e.s.mtime).padStart(6), C.dim], [' ', '']], 13, base));
@@ -479,6 +565,7 @@ function frameTree(W, H) {
   const br = cur && !S.flash ? gitBranch(cur.p.cwd) : '';
   const note = EMBED && E.note;
   const deepOn = S.deep || S.auto;
+  if (EMBED && !S.flash && searchOn && deepOn && S.loading && strW(nHits ? T.found(nHits) : T.noMatch) + 5 <= W) spinVisible = true;
   lines.push(fit(S.flash ? [[' ' + S.flash, C.warn]] : searchOn // durante una búsqueda, esta fila dice cuántos resultados hay y dónde se busca
     ? [[' ', ''], nHits ? [T.found(nHits), C.accent + C.bold] : [T.noMatch, C.warn], deepOn ? [S.loading ? '  ' + spin() + ' ' + T.searchingContent : '  · ' + T.inContent, C.dim] : ['', '']]
     : S.fb ? [[S.prompt !== null ? ' ' + T.mkIn + ' ' : ' ⌂ ', C.dim], [tailFit(S.fb.dir === '' ? T.fbDrives : shortPath(S.fb.dir) + (S.prompt !== null ? path.sep : ''), W - 14), C.accent]] : note ? [[' ' + note.t, C.ok]]
@@ -508,10 +595,13 @@ function frameTree(W, H) {
 }
 
 const tmux = (...a) => cp.execFileSync('tmux', a, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+const tmuxConfig = () => path.resolve(provider.isCodex ? codexHistory().CONFIG_DIR : CONFIG_DIR);
+const sessionName = () => tmuxSession(provider.id, tmuxConfig());
+const tmuxProviderEnv = () => ['HOPDECK_PROVIDER=' + provider.id, (provider.isCodex ? 'CODEX_HOME=' : 'CLAUDE_CONFIG_DIR=') + tmuxConfig()];
 const sq = (x) => `'${String(x).replace(/'/g, "'\\''")}'`;
 
 function chatCmd(bin, args, left) {
-  const run = ['env', 'HOPDECK_SKIP=1', 'HOPDECK_INSIDE=1', bin, ...args].map(sq).join(' ');
+  const run = ['env', 'HOPDECK_SKIP=1', 'HOPDECK_INSIDE=1', ...tmuxProviderEnv(), bin, ...args].map(sq).join(' ');
   const self = [process.execPath, __filename, '--idle'].map(sq).join(' ');
   const win = (t) => `"$(tmux display -p -t ${t} '#{window_id}')"`;
   return `printf '\\033[38;5;105m»\\033[0m  %s…\\n\\n' ${sq(T.opening)}; ${run}; tmux set-option -p -t "$TMUX_PANE" -u @hopdeck_key; tmux set-option -p -t "$TMUX_PANE" -u @hopdeck_title; ` +
@@ -519,7 +609,7 @@ function chatCmd(bin, args, left) {
 }
 
 function tmuxPanes() {
-  return tmux('list-panes', '-a', '-F', '#{pane_id}\t#{@hopdeck_key}').split('\n').filter(Boolean)
+  return tmux('list-panes', '-s', '-t', process.env.TMUX_PANE, '-F', '#{pane_id}\t#{@hopdeck_key}').split('\n').filter(Boolean)
     .map((l) => { const [id, key = ''] = l.split('\t'); return { id, key }; });
 }
 
@@ -537,10 +627,10 @@ function launchSlot(project, session) {
     if (!target) {
       const cmd = chatCmd(bin, provider.launchArgs(session, extraArgs), mine);
       const slotInfo = panes.find((x) => x.id === slot);
-      if (slotInfo && !slotInfo.key) { tmux('respawn-pane', '-k', '-t', slot, '-c', project.cwd, cmd); target = slot; }
-      else target = tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-c', project.cwd, cmd);
+      if (slotInfo && !slotInfo.key) { tmux('respawn-pane', '-k', '-t', slot, '-c', escapeTmux(project.cwd), cmd); target = slot; }
+      else target = tmux('new-window', '-d', '-t', '=' + sessionName() + ':', '-P', '-F', '#{pane_id}', '-c', escapeTmux(project.cwd), cmd);
       tmux('set-option', '-p', '-t', target, '@hopdeck_key', key);
-      tmux('set-option', '-p', '-t', target, '@hopdeck_title', project.name + ' › ' + (session ? session.title : T.newChat));
+      tmux('set-option', '-p', '-t', target, '@hopdeck_title', escapeTmux(clean(project.name + ' › ' + (session ? session.title : T.newChat))));
     }
     if (target !== slot) tmux('swap-pane', '-d', '-s', target, '-t', slot);
     tmux('select-pane', '-t', target);
@@ -556,25 +646,57 @@ function refreshLive() {
   } catch { /* sin tmux */ }
 }
 
-function reloadKeep() {
-  const e = flatList()[S.c];
-  return reloadAsync(() => {
-    if (!e) return;
-    const same = (x) => x.t === e.t && x.p.key === e.p.key && (e.t !== 's' || x.s.id === e.s.id);
-    const i = flatList().findIndex(same);
-    if (i >= 0) S.c = i;
-  });
+function selectionRestore() {
+  if (SIDEBAR || EMBED) {
+    const e = flatList()[S.c], open = S.projects.find((p) => p.key === S.open);
+    return () => {
+      if (open && !S.projects.some((p) => p.key === open.key)) S.open = S.projects.find((p) => samePath(p.cwd, open.cwd))?.key ?? null;
+      if (!e) return;
+      const key = S.projects.some((p) => p.key === e.p.key) ? e.p.key : S.projects.find((p) => samePath(p.cwd, e.p.cwd))?.key;
+      const sameSession = (s) => s.id === e.s.id || s.prior?.includes(e.s.id);
+      const sameRow = (x) => x.t === e.t && x.p.key === key && (e.t === 's' ? sameSession(x.s) : e.t !== 'l' || x.key === e.key);
+      let rows = flatList(), i = rows.findIndex(sameRow);
+      if (i < 0 && e.t === 's' && S.open === key && view().find((v) => v.p.key === key)?.ss.some(sameSession)) {
+        S.more.add(key); rows = flatList(); i = rows.findIndex(sameRow);
+      }
+      if (i < 0) i = rows.findIndex((x) => x.t === 'p' && x.p.key === key);
+      if (i >= 0) S.c = i;
+    };
+  }
+  const cur = view()[S.pi], session = cur?.ss[S.si - 1];
+  return () => {
+    if (!cur) return;
+    const list = view(), i = list.findIndex((v) => v.p.key === cur.p.key);
+    if (i < 0) return;
+    S.pi = i;
+    if (session) S.si = list[i].ss.findIndex((s) => s.id === session.id || s.prior?.includes(session.id)) + 1;
+  };
 }
 
+const reloadKeep = () => reloadAsync();
+const closeClaudeHistory = () => { historyAbort.abort(); historyScanner.closeWatcher(); };
+
 function qsItems() {
-  const q = S.qs.q.trim(); const items = [];
+  const version = flatList(), q = S.qs.q.trim();
+  if (qsView !== version) { qsMemo.clear(); qsView = version; }
+  if (qsMemo.has(q)) return qsMemo.get(q);
+  const result = computeQsItems(q);
+  if (qsMemo.size >= 32) qsMemo.delete(qsMemo.keys().next().value);
+  qsMemo.set(q, result);
+  return result;
+}
+
+function computeQsItems(q) {
+  const words = queryWords(q), items = [];
   for (const p of S.projects) {
     if (p.hidden && !S.showHidden) continue;
-    for (const x of p.sessions) { if (CFG.archived.includes(x.id) && !S.showHidden) continue; items.push({ p, s: x }); }
+    for (const x of p.sessions) {
+      if (archived.has(x.id) && !S.showHidden) continue;
+      const sc = q ? fuzzyWords(words, searchText(p, x)) : 0;
+      if (sc >= 0) items.push({ p, s: x, sc });
+    }
   }
-  if (!q) return items.sort((a, b) => b.s.mtime - a.s.mtime).slice(0, 200);
-  return items.map((it) => ({ it, sc: fuzzy(q, it.p.name + ' ' + it.s.title + ' ' + it.s.first) })).filter((x) => x.sc >= 0)
-    .sort((a, b) => b.sc - a.sc || b.it.s.mtime - a.it.s.mtime).slice(0, 200).map((x) => x.it);
+  return items.sort((a, b) => b.sc - a.sc || b.s.mtime - a.s.mtime).slice(0, 200).map(({ p, s }) => ({ p, s }));
 }
 
 function doRename(x, name) {
@@ -626,14 +748,17 @@ const newFolderBase = () => (S.fb && S.fb.dir ? S.fb.dir : os.homedir());
 
 // ── Selector de carpetas: se navega con flechas desde ~ y se elige dónde abrir el chat ──
 const FB_SKIP = new Set(['AppData', 'Application Data', 'Local Settings', 'Cookies', 'NetHood', 'PrintHood', 'Recent', 'SendTo', 'Start Menu', 'Templates', 'node_modules', '$Recycle.Bin', 'System Volume Information']);
-function listDrives() { // Windows: letras de unidad disponibles
-  const out = [];
-  for (let c = 65; c <= 90; c++) { const r = String.fromCharCode(c) + ':\\'; try { if (fs.existsSync(r)) out.push(r); } catch { /* */ } }
-  return out;
+function listDrives(onDrive, { access = fs.promises.access, timeout = 1500 } = {}) {
+  for (let c = 65; c <= 90; c++) {
+    const root = String.fromCharCode(c) + ':\\';
+    let expired = false;
+    const timer = setTimeout(() => { expired = true; }, timeout);
+    access(root).then(() => { clearTimeout(timer); if (!expired) onDrive(root); }, () => clearTimeout(timer));
+  }
 }
 /** Subcarpetas visibles de `dir` (ocultas y carpetas de sistema solo si `hid`). dir === '' → unidades de Windows. */
 function fbNames(dir, hid) {
-  if (dir === '') return listDrives();
+  if (dir === '') return [];
   try {
     return fs.readdirSync(dir, { withFileTypes: true })
       .filter((d) => {
@@ -652,6 +777,17 @@ function fbOpen(dir, sel) {
   S.fb = { dir, names: fbNames(dir, hid), i: 0, off: 0, hid, q: '', qp: 0, filt: false };
   const rows = fbRows(), j = sel ? rows.findIndex((r) => r.k === 'dir' && r.n === sel) : -1;
   S.fb.i = j >= 0 ? j : 0;
+  if (dir === '') {
+    const f = S.fb;
+    listDrives((root) => {
+      if (S.fb !== f) return;
+      const current = (f.i || f.names.includes(sel)) ? fbRows()[f.i]?.n : null;
+      const selected = root === sel && !f.q ? sel : current;
+      f.names.push(root); f.names.sort();
+      f.i = Math.max(0, fbRows().findIndex((row) => row.n === selected));
+      render();
+    });
+  }
 }
 function fbRows() {
   const f = S.fb, r = [];
@@ -660,7 +796,9 @@ function fbRows() {
   if (f.dir === os.homedir() && !f.q) {
     for (const x of (Array.isArray(CFG.recent) ? CFG.recent : [])) {
       if (r.filter((y) => y.k === 'recent').length >= 5) break;
-      if (x && x.dir && x.dir !== f.dir && fs.existsSync(x.dir)) r.push({ k: 'recent', dir: x.dir });
+      if (!x || typeof x.dir !== 'string' || !x.dir || !fs.existsSync(x.dir)) continue;
+      const dir = realFolder(x.dir);
+      if (!sameFolder(dir, f.dir) && !r.some((y) => y.k === 'recent' && samePath(y.dir, dir))) r.push({ k: 'recent', dir });
     }
   }
   const q = f.q.toLowerCase(), ds = f.names.filter((n) => !q || n.toLowerCase().includes(q));
@@ -710,13 +848,20 @@ function fbKey(k, raw) {
   else if (k === ' ') return fbChoose();
   else if (k === 'n' && f.dir !== '') setPrompt('', 'folder');
   else if (k === '/') { f.filt = true; f.qp = [...f.q].length; }
-  else if (k === '.') { const sel = (fbRows()[f.i] || {}).n; f.hid = !f.hid; f.names = fbNames(f.dir, f.hid); f.i = Math.max(0, fbRows().findIndex((r) => r.k === 'dir' && r.n === sel)); f.off = 0; }
+  else if (k === '.') { const sel = (fbRows()[f.i] || {}).n; f.hid = !f.hid; if (f.dir !== '') f.names = fbNames(f.dir, f.hid); f.i = Math.max(0, fbRows().findIndex((r) => r.k === 'dir' && r.n === sel)); f.off = 0; }
   else if (k === '~') fbOpen(os.homedir());
   render();
 }
 
 function recordFolder(d) {
-  CFG.recent = [{ dir: d, t: Date.now() }, ...(Array.isArray(CFG.recent) ? CFG.recent : []).filter((x) => x && x.dir !== d)].slice(0, 12);
+  const recent = [{ dir: realFolder(d), t: Date.now() }];
+  for (const x of Array.isArray(CFG.recent) ? CFG.recent : []) {
+    if (recent.length === 12) break;
+    if (!x || typeof x.dir !== 'string' || !x.dir) continue;
+    const dir = realFolder(x.dir);
+    if (!recent.some((y) => samePath(y.dir, dir))) recent.push({ ...x, dir });
+  }
+  CFG.recent = recent;
   saveCfg();
 }
 
@@ -731,9 +876,10 @@ function openFolder(txt) {
     S.confirmMk = null;
     try { fs.mkdirSync(d, { recursive: true }); } catch (e) { flash(T.mkFail + ': ' + String(e.message).split('\n')[0]); return; }
   }
-  S.fb = null; recordFolder(d);
-  const proj = S.projects.find((p) => p.cwd === d) || { key: '__open', cwd: d, name: baseName(d), sessions: [], mtime: Date.now() };
-  launch(proj, null);
+  const dir = realFolder(d);
+  S.fb = null; recordFolder(dir);
+  const proj = S.projects.find((p) => sameFolder(p.cwd, dir)) || { key: '__open', name: baseName(dir), sessions: [], mtime: Date.now() };
+  launch({ ...proj, cwd: dir }, null);
 }
 
 function onKeyTree(raw) {
@@ -748,10 +894,9 @@ function onKeyTree(raw) {
   if (S.help) { S.help = false; return render(); }
   if (k === 'ctrlp' || k === 'f5') { S.qs = S.qs ? null : { q: '', pc: 0, i: 0, off: 0 }; return render(); }
   if (S.qs) {
-    const items = qsItems();
     if (k === 'esc') S.qs = null;
     else if (k === 'enter') {
-      const it = items[S.qs.i]; S.qs = null;
+      const it = qsItems()[S.qs.i]; S.qs = null;
       if (it) {
         S.open = it.p.key; S.query = ''; queryChanged();
         const i = flatList().findIndex((x) => x.t === 's' && x.s.id === it.s.id); if (i >= 0) S.c = i;
@@ -759,7 +904,7 @@ function onKeyTree(raw) {
       }
     }
     else if (k === 'up') S.qs.i = Math.max(0, S.qs.i - 1);
-    else if (k === 'down') S.qs.i = Math.min(items.length - 1, S.qs.i + 1);
+    else if (k === 'down') S.qs.i = Math.min(qsItems().length - 1, S.qs.i + 1);
     else { const r = editBuf(S.qs.q, S.qs.pc, k, raw); if (r) { if (r.s !== S.qs.q) S.qs.i = 0; S.qs.q = r.s; S.qs.pc = r.pos; } }
     return render();
   }
@@ -804,7 +949,7 @@ function onKeyTree(raw) {
     case 'enter': case 'right': case 'l':
       if (!e) break;
       if (e.t === 'p') { S.open = (e.open && k === 'enter') ? null : e.p.key; top(); }
-      else if (e.t === 'm') { S.more.add(e.p.key); }
+      else if (e.t === 'm') { S.more.add(e.p.key); flatMemo = null; }
       else if (e.t === 'l') { const x = E.sessions.get(e.key); if (x) { x.unseen = false; E.shown = e.key; E.focus = 'right'; } return render(); }
       else return launch(e.p, e.t === 's' ? e.s : null);
       break;
@@ -820,9 +965,8 @@ function onKeyTree(raw) {
     case 'R': if (e && e.t === 's') { setPrompt(e.s.title, 'rename'); S.renameTarget = e.s; } break;
     case 'a':
       if (e && e.t === 's') {
-        const i = CFG.archived.indexOf(e.s.id);
-        if (i >= 0) CFG.archived.splice(i, 1); else CFG.archived.push(e.s.id);
-        saveCfg(); S.flash = i >= 0 ? T.unarchMsg : T.archMsg;
+        const added = toggleArchive(e.s.id);
+        saveCfg(); S.flash = added ? T.archMsg : T.unarchMsg;
       }
       break;
     case 'c': {
@@ -834,15 +978,15 @@ function onKeyTree(raw) {
     case 'i': case 'f7':
       if (e && e.t === 's') {
         if (EMBED) return openGallery(e.p.name, e.s);
-        imagesOf(e.s).then((imgs) => { // con tmux no hay panel propio: se abren en el visor del sistema
+        imagesOf(e.s).then(async (imgs) => { // con tmux no hay panel propio: se abren en el visor del sistema
           if (!imgs.length) return flash(T.noImages);
-          openExternal(exportImages(imgs).dir); flash(T.imgFolder);
+          flash(await openerMessage(openExternal, exportImages(imgs).dir, T.imgFolder, T.imgOpenFailed));
         });
       } else if (EMBED) return openGalleryShown();
       break;
     case '[': return adjustSidebar(-4);
     case ']': return adjustSidebar(4);
-    case 'H': S.showHidden = !S.showHidden; break;
+    case 'H': S.showHidden = !S.showHidden; invalidateView(); break;
     case 'p': case 'x':
       if (e) {
         const pr = e.p, f = k === 'p' ? 'pinned' : 'hidden';
@@ -869,51 +1013,79 @@ function idle() {
     rows.forEach(([st, t], i) => { out += `\x1b[${top + art.length + gap + i};${Math.max(1, Math.floor((c - strW(t.replace('\u0001', ''))) / 2) + 1)}H${st}${paintMark(t)}${R}`; });
     process.stdout.write(out);
   };
+  watchShutdown(); idleCursor = true;
   draw(); process.stdout.on('resize', draw);
-  const bye = () => { process.stdout.write('\x1b[?25h'); process.exit(0); };
-  process.on('SIGTERM', bye); process.on('SIGHUP', bye);
   setInterval(() => { /* mantiene vivo el panel */ }, 1 << 30);
 }
 
-function hasTmux() { try { return cp.spawnSync('tmux', ['-V'], { stdio: 'ignore' }).status === 0; } catch { return false; } }
+function installedTmux() {
+  if (WIN) return null;
+  const result = cp.spawnSync('tmux', ['-V'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  return result.status === 0 ? parseTmuxVersion(result.stdout) : null;
+}
 
 /** Crea (o reabre) la sesión tmux: panel lateral con el hub + panel derecho para los chats. */
 function bootstrap() {
   const cols = process.stdout.columns || 120, rows = process.stdout.rows || 32;
-  const sock = ['-L', 'hopdeck'];
-  let confDir = null; // carpeta privada y aleatoria: un nombre fijo en /tmp permitiría que otro usuario del equipo colara su configuración
-  const has = cp.spawnSync('tmux', [...sock, 'has-session', '-t', 'hopdeck'], { stdio: 'ignore' }).status === 0;
+  const sock = ['-L', 'hopdeck'], name = sessionName(), target = '=' + name;
+  const has = cp.spawnSync('tmux', [...sock, 'has-session', '-t', target], { stdio: 'ignore' }).status === 0;
+  let created = false;
   if (!has) {
-    confDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hopdeck-tmux-'));
+    const confDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hopdeck-tmux-'));
     const conf = path.join(confDir, 'tmux.conf');
-    fs.writeFileSync(conf, [
-      'set -g default-shell /bin/sh', 'set -g mouse on', 'set -g escape-time 10', 'set -g history-limit 50000',
-      'set -g focus-events on', 'set -g default-terminal "screen-256color"', 'set -ga terminal-overrides ",*:Tc"',
-      'set -g status on', 'set -g status-style "bg=default,fg=colour244"', 'set -g status-left ""', 'set -g status-right-length 120',
-      `set -g status-right "#[fg=colour105]F1#[fg=colour244] ${T.bar1}   #[fg=colour105]F2#[fg=colour244] ${T.bar2}   #[fg=colour105]Ctrl+b d#[fg=colour244] ${T.bar3} "`,
-      'setw -g window-status-format ""', 'setw -g window-status-current-format ""',
-      'set -g pane-border-status top',
-      'set -g pane-border-format "#{?@hopdeck_title, #[fg=colour105#,bold]#{@hopdeck_title}#[default] ,}"',
-      'set -g pane-border-style "fg=colour239"', 'set -g pane-active-border-style "fg=colour105"',
-      'bind -n F1 select-pane -L', 'bind -n F2 select-pane -R', '',
-    ].join('\n'));
-    const me = [process.execPath, __filename];
-    const t = (...a) => cp.execFileSync('tmux', [...sock, ...a], { encoding: 'utf8' }).trim();
-    const right = t('-f', conf, 'new-session', '-d', '-s', 'hopdeck', '-x', String(cols), '-y', String(rows), '-P', '-F', '#{pane_id}',
-      ['env', 'HOPDECK_INSIDE=1', ...me, '--idle'].map(sq).join(' '));
-    try { fs.rmSync(confDir, { recursive: true, force: true }); } catch { /* */ } // tmux ya leyó la configuración
-    const sw = CFG.sidebar ? clamp(CFG.sidebar, 24, 80) : clamp(Math.floor(cols * 0.3), 38, 46);
-    const left = t('split-window', '-hb', '-t', right, '-l', String(sw), '-P', '-F', '#{pane_id}',
-      ['env', 'HOPDECK_INSIDE=1', ...me, '--sidebar', ...extraArgs].map(sq).join(' '));
-    t('select-pane', '-t', left);
+    try {
+      fs.writeFileSync(conf, [
+        'set -g default-shell /bin/sh', 'set -g mouse on', 'set -g escape-time 10', 'set -g history-limit 50000',
+        'set -g focus-events on', 'set -g default-terminal "screen-256color"', ...(TRUE ? ['set -ga terminal-overrides ",*:Tc"'] : []),
+        'set -g status on', 'set -g status-style "bg=default,fg=colour244"', 'set -g status-left ""', 'set -g status-right-length 120',
+        `set -g status-right "#[fg=colour105]F1#[fg=colour244] ${T.bar1}   #[fg=colour105]F2#[fg=colour244] ${T.bar2}   #[fg=colour105]Ctrl+b d#[fg=colour244] ${T.bar3} "`,
+        'setw -g window-status-format ""', 'setw -g window-status-current-format ""',
+        'set -g pane-border-status top',
+        'set -g pane-border-format "#{?@hopdeck_title, #[fg=colour105#,bold]#{@hopdeck_title}#[default] ,}"',
+        'set -g pane-border-style "fg=colour239"', 'set -g pane-active-border-style "fg=colour105"',
+        'bind -n F1 select-pane -L', 'bind -n F2 select-pane -R', '',
+      ].join('\n'));
+      const me = [process.execPath, __filename];
+      const t = (...a) => cp.execFileSync('tmux', [...sock, ...a], { encoding: 'utf8' }).trim();
+      const right = t('-f', conf, 'new-session', '-d', '-s', name, '-x', String(cols), '-y', String(rows), '-P', '-F', '#{pane_id}',
+        ['env', 'HOPDECK_INSIDE=1', ...tmuxProviderEnv(), ...me, '--idle'].map(sq).join(' '));
+      created = true;
+      const sw = CFG.sidebar ? clamp(CFG.sidebar, 24, 80) : clamp(Math.floor(cols * 0.3), 38, 46);
+      const left = t('split-window', '-hb', '-t', right, '-l', String(sw), '-P', '-F', '#{pane_id}',
+        ['env', 'HOPDECK_INSIDE=1', ...tmuxProviderEnv(), ...me, '--sidebar', ...extraArgs].map(sq).join(' '));
+      t('select-pane', '-t', left);
+    } catch (err) {
+      if (created) cp.spawnSync('tmux', [...sock, 'kill-session', '-t', target], { stdio: 'ignore' });
+      console.error(T.tmuxStartFailed(clean(err.message)));
+      process.exitCode = 1;
+      return;
+    } finally { try { fs.rmSync(confDir, { recursive: true, force: true }); } catch { /* */ } }
   }
-  cp.spawnSync('tmux', [...sock, 'attach', '-t', 'hopdeck'], { stdio: 'inherit' });
+  const result = cp.spawnSync('tmux', [...sock, 'attach', '-t', target], { stdio: 'inherit' });
+  if (result.status !== 0) {
+    if (created) cp.spawnSync('tmux', [...sock, 'kill-session', '-t', target], { stdio: 'ignore' });
+    console.error(T.tmuxAttachFailed(result.error?.message || result.signal || result.status));
+    process.exitCode = result.status || 1;
+  }
 }
 
 // ───────────────────────── modo embebido (PowerShell / sin tmux) ─────────────────────────
 // Un terminal virtual (xterm headless + PTY) dibujado dentro del panel derecho.
+const UNIX_PTY = ['darwin', 'linux'].includes(process.platform);
+function spawnHelper() {
+  const system = process.platform + '-' + process.arch;
+  try {
+    const entry = require.resolve('@lydell/node-pty');
+    const platformEntry = require.resolve('@lydell/node-pty-' + system, { paths: [path.dirname(entry)] });
+    const helper = path.resolve(path.dirname(platformEntry), '..', 'prebuilds', system, 'spawn-helper');
+    return fs.existsSync(helper) ? helper : null;
+  } catch { return null; }
+}
+const spawnHelperHint = (helper) => helper ? T.ptyChmod(sq(helper)) : T.ptyGeneric;
+
 function loadDeps() {
   try { return { pty: require('@lydell/node-pty'), Terminal: require('@xterm/headless').Terminal }; } catch { return null; }
+  finally { profile.first('loadDepsDone'); }
 }
 
 /** Límites de un panel lateral al arrastrar su borde con el ratón: del 15 % al 50 % del ancho (y nunca menos de 20 columnas). */
@@ -954,14 +1126,19 @@ function dragPanel(which, x) {
 
 // ───────────────────────── panel de git (tercer panel, F8) ─────────────────────────
 const GIT_W = 38, GIT_MIN_CHAT = 60;
-const GITC = new Map(); // carpeta → { t, loading, data }
-/** Estado de git de la carpeta, de la caché; si tiene más de 4 s se vuelve a leer en segundo plano. */
-function gitInfo(cwd) {
+const GITC = new LRU(32); // carpeta → { t, loading, read }
+let background;
+function gitInfo(cwd, checkNow = false) {
   const hit = GITC.get(cwd), now = Date.now();
-  if (hit && (hit.loading || now - hit.t < 4000)) return hit.data;
-  GITC.set(cwd, { t: hit ? hit.t : 0, loading: true, data: hit ? hit.data : null });
-  gitlib.readGit(cwd).then((data) => { GITC.set(cwd, { t: Date.now(), loading: false, data }); if (active && E.git) scheduleRender(); });
-  return hit ? hit.data : null;
+  if (hit && (hit.loading || (!checkNow && (background?.focused === false || now - hit.t < 4000)))) return hit.read?.data ?? null;
+  const entry = { t: now, loading: true, read: hit?.read };
+  GITC.set(cwd, entry);
+  gitlib.refreshGit(cwd, entry.read).then((result) => {
+    const changed = entry.read !== result;
+    entry.read = result; entry.t = Date.now(); entry.loading = false;
+    if (changed && GITC.peek(cwd) === entry && active && E.git) scheduleRender();
+  });
+  return entry.read?.data ?? null;
 }
 const gitCwd = () => {
   const sh = E.sessions.get(E.shown);
@@ -1027,15 +1204,36 @@ function sgr(c, fgMode) {
   const isDef = fgMode ? c.isFgDefault() : c.isBgDefault();
   if (isDef) return '';
   const v = fgMode ? c.getFgColor() : c.getBgColor();
-  if (fgMode ? c.isFgRGB() : c.isBgRGB()) return `;${base + 8};2;${(v >> 16) & 255};${(v >> 8) & 255};${v & 255}`;
+  if (fgMode ? c.isFgRGB() : c.isBgRGB()) {
+    const r = (v >> 16) & 255, g = (v >> 8) & 255, b = v & 255;
+    return TRUE ? `;${base + 8};2;${r};${g};${b}` : `;${base + 8};5;${rgbTo256(r, g, b)}`;
+  }
   if (v < 8) return `;${base + v}`;
   if (v < 16) return `;${base + 60 + v - 8}`;
   return `;${base + 8};5;${v}`;
 }
 
+const termRows = new WeakMap();
 function termRow(term, y, width, sel, from = 0) {
-  const buf = term.buffer.active;
-  const line = buf.getLine(buf.viewportY + y);
+  const buf = term.buffer.active, line = buf.getLine(buf.viewportY + y);
+  // xterm 6 guarda los caracteres simples y sus estilos en tres enteros por celda.
+  // Las celdas combinadas o con atributos extendidos usan el dibujo normal.
+  const raw = line?._line, data = raw?._data;
+  if (sel || from || width !== term.cols || !(data instanceof Uint32Array) || data.length !== line.length * 3 ||
+      !raw._combined || !raw._extendedAttrs || Object.keys(raw._combined).length || Object.keys(raw._extendedAttrs).length) {
+    return drawTermRow(term, buf, line, width, sel, from);
+  }
+  let cache = termRows.get(term);
+  if (!cache) { cache = new Map(); termRows.set(term, cache); }
+  const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength), hit = cache.get(raw);
+  if (hit && hit.width === width && hit.bytes.equals(bytes)) return hit.row;
+  if (!hit && cache.size >= term.rows * 2) cache.delete(cache.keys().next().value);
+  const row = drawTermRow(term, buf, line, width, sel, from);
+  cache.set(raw, { width, bytes: Buffer.from(bytes), row });
+  return row;
+}
+
+function drawTermRow(term, buf, line, width, sel, from) {
   let out = '', used = 0, last = null;
   if (line) {
     const cell = buf.getNullCell();
@@ -1100,7 +1298,7 @@ function loaderRow(y, width, height, title) {
 // ───────────────────────── imágenes de las conversaciones ─────────────────────────
 // Claude Code guarda las imágenes adjuntas como bloques base64 dentro del historial. Se muestran con
 // "medios bloques" (▀: dos píxeles por celda), que funciona en cualquier terminal con color.
-const IMG = new Map(); // archivo → { m, images }
+const IMG = new LRU(3, 150 * 1024 * 1024); // archivo → { m, images }
 
 const maxImages = () => (CFG.maxImages > 0 ? CFG.maxImages : 200); // configurable en ~/.hopdeck.json
 const previewMsgs = () => (CFG.previewMsgs > 0 ? CFG.previewMsgs : 12);
@@ -1110,20 +1308,34 @@ async function imagesOf(x) {
   const key = provider.isCodex ? 'codex:' + x.id : x.file, hit = IMG.get(key);
   if (hit && hit.m === x.mtime && Date.now() < hit.until) return hit.images;
   const entry = { m: x.mtime, until: provider.isCodex ? Date.now() + 2000 : Infinity,
-    images: provider.isCodex ? codexHistory.imagesSession(x, maxImages()) : extractImages(x.file) };
+    images: provider.isCodex ? codexHistory().imagesSession(x, maxImages()) : extractImages(x.file) };
   IMG.set(key, entry);
-  try { return await entry.images; } catch (err) { if (IMG.get(key) === entry) IMG.delete(key); throw err; }
+  try {
+    const list = await entry.images;
+    if (IMG.peek(key) === entry) IMG.weigh(key, list.reduce((bytes, im) => bytes + im.data.length * 2, 0));
+    return list;
+  } catch (err) { if (IMG.peek(key) === entry) IMG.delete(key); throw err; }
 }
 
 /** Abre un archivo o carpeta con el programa por defecto del sistema. */
-function openExternal(target) {
-  if (process.env.HOPDECK_OPEN_LOG) { try { fs.appendFileSync(process.env.HOPDECK_OPEN_LOG, target + '\n'); } catch { /* */ } return; } // pruebas: no se abre ningún visor
-  const quiet = (cmd, args) => { try { const c = cp.spawn(cmd, args, { stdio: 'ignore', detached: true, windowsHide: true }); c.on('error', () => {}); c.unref(); } catch { /* */ } };
-  if (WIN) quiet('cmd', ['/c', 'start', '', target]);
-  else if (process.platform === 'darwin') quiet('open', [target]);
-  else if (process.env.WSL_DISTRO_NAME) { try { quiet('explorer.exe', [cp.execFileSync('wslpath', ['-w', target], { encoding: 'utf8' }).trim()]); } catch { quiet('xdg-open', [target]); } }
-  else quiet('xdg-open', [target]);
+function openExternal(target, { platform = process.platform, env = process.env, spawn = cp.spawn, onError } = {}) {
+  if (env.HOPDECK_OPEN_LOG) {
+    try { fs.appendFileSync(env.HOPDECK_OPEN_LOG, target + '\n'); return Promise.resolve(true); } catch { return Promise.resolve(false); }
+  }
+  const open = (command, file) => spawnOpener(command, file, { spawn, onError });
+  if (platform === 'win32') return open('explorer.exe', target);
+  if (platform === 'darwin') return open('open', target);
+  if (isWSL({ platform, env })) {
+    try { return open('explorer.exe', cp.execFileSync('wslpath', ['-w', target], { encoding: 'utf8' }).trim()); } catch { /* */ }
+  }
+  return open('xdg-open', target);
 }
+async function openerMessage(open, target, success, failed) {
+  let missing = false;
+  const ok = await open(target, { onError: (error, command) => { missing = process.platform === 'linux' && command === 'xdg-open' && error.code === 'ENOENT'; } });
+  return ok ? success : failed(missing);
+}
+function openerNote(t) { E.note = { t, until: Date.now() + 2500 }; scheduleRender(); }
 
 /**
  * Extensión de una imagen según sus primeros bytes (no según el "media_type" del historial, que no es de fiar:
@@ -1150,13 +1362,14 @@ function exportImages(images) {
     return ext ? f : null; // lo que no es una imagen reconocible se guarda como .bin y no se abre
   }) };
 }
-function cleanExports() { for (const d of EXPORT_DIRS) { try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* */ } } EXPORT_DIRS.clear(); }
+function cleanExports() { for (const d of EXPORT_DIRS) { try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch { /* */ } } EXPORT_DIRS.clear(); }
 
 async function openGallery(project, x) {
   const g = { project, title: x.title, file: x.file, id: x.id, images: [], i: 0, loading: true, pending: false, dec: new Map(), cache: new Map() };
+  if (E.hover) E.hover.g.pending = false;
   E.gallery = g; ensureSpin(); render();
   try { g.images = await imagesOf(x); } catch { g.images = []; }
-  g.loading = false; render();
+  g.loading = false; if (E.gallery === g && active) render();
 }
 
 /** Galería del chat abierto: si es nuevo, su archivo es la sesión más reciente del proyecto. */
@@ -1229,24 +1442,17 @@ async function openGalleryShown() {
 /** Cuadro flotante con la imagen del hover: se dibuja sobre el chat, pegado a la marca [Image #N], sin tapar el resto. */
 function hoverPopup(hv, rw, th) {
   const g = hv.g, img = g.images[0]; if (!img) return null;
-  if (!g.dec.has(0) && !g.pending) {
-    g.pending = true; ensureSpin();
-    setImmediate(() => { let d = false; try { d = decodeImage(img) || false; } catch { d = false; } g.dec.set(0, d); g.pending = false; if (active) render(); });
-  }
+  const sxOn = sixelOn();
+  const layout = sxOn ? { maxW: Math.max(8, Math.min(rw - 6, 36)), maxH: Math.max(2, Math.min(th - 5, 9)), cw: E.cell.w, ch: E.cell.h }
+    : { maxW: Math.max(8, Math.min(rw - 6, 96)), maxH: Math.max(2, Math.min(th - 6, 18)) * 2 };
+  const { result, key } = galleryImage(g, layout, () => E.hover === hv && !E.gallery);
   const d = g.dec.get(0), lab = ` [Image #${hv.n}] `;
   let rows, tw, sx = null;
-  if (d && d.rgba && sixelOn()) { // imagen real: se deja un hueco en blanco del tamaño de la imagen y se dibuja encima con Sixel
-    const cw = E.cell.w, ch = E.cell.h, maxCols = Math.max(8, Math.min(rw - 6, 36)), maxRows = Math.max(2, Math.min(th - 5, 9)); // vista previa pequeña: como mucho 36×9 celdas
-    const k = Math.min((maxCols * cw) / d.w, (maxRows * ch) / d.h, 3);
-    const iw = Math.max(1, Math.min(maxCols, Math.round((d.w * k) / cw))), ih = Math.max(1, Math.min(maxRows, Math.round((d.h * k) / ch))), key = `sx:${iw}x${ih}`;
-    let data = g.cache.get(key);
-    if (!data) { data = encodeSixel(scaleBox(d.rgba, d.w, d.h, iw * cw, ih * ch), iw * cw, ih * ch); g.cache.clear(); g.cache.set(key, data); }
-    sx = { data, iw, ih, key }; tw = iw; rows = Array.from({ length: ih }, () => ' '.repeat(iw));
-  } else if (d && d.rgba) {
-    const sz = fitSize(d.w, d.h, Math.max(8, Math.min(rw - 6, 96)), Math.max(2, Math.min(th - 6, 18)) * 2), key = `${sz.tw}x${sz.th}`;
-    let hb = g.cache.get(key);
-    if (!hb) { hb = halfBlocks(scaleBox(d.rgba, d.w, d.h, sz.tw, sz.th), sz.tw, sz.th); g.cache.clear(); g.cache.set(key, hb); }
-    rows = hb; tw = sz.tw;
+  if (result?.iw) {
+    const { display: data, iw, ih } = result;
+    sx = { data, iw, ih, key: hv.k + ':' + key }; tw = iw; rows = Array.from({ length: ih }, () => ' '.repeat(iw));
+  } else if (result) {
+    rows = result.display; tw = result.tw;
   } else {
     const txt = d === undefined ? spin() + ' …' : `${T.imgNoPrev} (${img.media || '?'})`; // el formato ayuda a saber por qué no se pudo leer
     tw = Math.max(strW(lab) + 1, Math.min(strW(txt) + 2, Math.max(8, rw - 4)));
@@ -1268,7 +1474,7 @@ async function imageForMarker(sh, n, y) {
   try {
     const sess = await shownSession(sh);
     if (!sess) return null;
-    if (provider.isCodex) return await codexHistory.imageForNumber(sess, n, codexMarkerOffset(sh.term, y, n));
+    if (provider.isCodex) return await codexHistory().imageForNumber(sess, n, codexMarkerOffset(sh.term, y, n));
     const imgs = await imagesOf(sess);
     let img = imgs.find((im) => im.n === n) || (imgs.some((im) => im.n) ? null : imgs[n - 1]) || null;
     if (!img && imgs.length >= maxImages()) img = await images.findImageByNumber(sess.file, n); // pasó el límite de la galería: se busca en todo el archivo
@@ -1294,12 +1500,10 @@ function codexMarkerOffset(term, y, n) {
  */
 async function openMarkerImage(sh, n, y) {
   const img = await imageForMarker(sh, n, y);
-  const note = (t) => { E.note = { t, until: Date.now() + 2500 }; scheduleRender(); };
-  if (!img) return note(T.hoverMiss(n));
+  if (!img) return openerNote(T.hoverMiss(n));
   const { files } = exportImages([img]);
-  if (!files[0]) return note(T.imgNoPrev); // no es una imagen reconocible: no se abre
-  openExternal(files[0]);
-  note(T.imgOpened(n));
+  if (!files[0]) return openerNote(T.imgNoPrev); // no es una imagen reconocible: no se abre
+  openerNote(await openerMessage(openExternal, files[0], T.imgOpened(n), T.imgOpenFailed));
 }
 
 function hoverChat(sh, x, y) {
@@ -1322,6 +1526,30 @@ function hoverChat(sh, x, y) {
   })();
 }
 
+function pruneGallery(g) {
+  for (const map of [g.dec, g.cache]) for (const index of map.keys()) if (Math.abs(index - g.i) > 2) map.delete(index);
+}
+
+function galleryImage(g, layout, visible) {
+  const i = g.i, key = `${layout.maxW}:${layout.maxH}:${layout.cw || 0}:${layout.ch || 0}`;
+  const hit = g.cache.get(i), decoded = g.dec.get(i);
+  if (hit?.key === key) { g.pending = false; return { result: hit.result, key }; }
+  if (decoded === false) { g.pending = false; return {}; }
+  if (g.pending?.i === i && g.pending.key === key) return {};
+  const job = g.pending = { i, key };
+  const current = () => visible() && g.i === i && g.pending === job;
+  if (decoded) g.dec.delete(i); // el búfer pasa al hilo y se recupera con el resultado
+  ensureSpin();
+  imageWorker.request({ img: decoded ? null : g.images[i], decoded, layout }, current).then((result) => {
+    if (!current()) { if (g.pending === job) g.pending = false; return; }
+    g.pending = false; g.dec.set(i, result?.decoded || false);
+    if (result) g.cache.set(i, { key, result: { ...result, decoded: undefined, w: result.decoded.w, h: result.decoded.h } });
+    else g.cache.delete(i);
+    if (active) scheduleRender();
+  });
+  return {};
+}
+
 function galleryRows(rw, th, g = E.gallery) {
   const rows = [], blank = ' '.repeat(rw);
   const center = (segs) => { const t = segs.map((q) => q[0]).join(''); const pad = Math.max(0, Math.floor((rw - strW(t)) / 2)); return ' '.repeat(pad) + fit(segs, Math.max(1, rw - pad)); };
@@ -1330,17 +1558,11 @@ function galleryRows(rw, th, g = E.gallery) {
   else if (!g.images.length) content = [center([[T.noImages, C.dim]])];
   else {
     const img = g.images[g.i];
-    if (!g.dec.has(g.i) && !g.pending) {
-      g.pending = true; ensureSpin();
-      setImmediate(() => { let d = false; try { d = decodeImage(img) || false; } catch { d = false; } g.dec.set(g.i, d); g.pending = false; if (active) render(); });
-    }
-    const d = g.dec.get(g.i);
-    if (d === undefined) content = [center([[spin() + '  ' + T.decoding, C.accent]])];
-    else if (d === false) content = [center([[T.imgNoPrev, C.warn]]), center([[img.media + ' · o', C.dim]])];
+    const { result } = galleryImage(g, { maxW: rw, maxH: body * 2 }, () => E.gallery === g);
+    if (g.dec.get(g.i) === false) content = [center([[T.imgNoPrev, C.warn]]), center([[img.media + ' · o', C.dim]])];
+    else if (!result) content = [center([[spin() + '  ' + T.decoding, C.accent]])];
     else {
-      const { tw, th: th2 } = fitSize(d.w, d.h, rw, body * 2), key = `${g.i}:${tw}x${th2}`;
-      let img2 = g.cache.get(key);
-      if (!img2) { img2 = halfBlocks(scaleBox(d.rgba, d.w, d.h, tw, th2), tw, th2); g.cache.clear(); g.cache.set(key, img2); }
+      const { tw, display: img2 } = result;
       const pad = Math.floor((rw - tw) / 2);
       content = img2.map((l) => ' '.repeat(pad) + l + ' '.repeat(Math.max(0, rw - pad - tw)));
     }
@@ -1358,22 +1580,25 @@ function galleryKey(raw) {
   else if (k === 'right' || k === 'l' || k === 'n') g.i = Math.min(Math.max(0, n - 1), g.i + 1);
   else if (k === 'home') g.i = 0;
   else if (k === 'end') g.i = Math.max(0, n - 1);
-  else if (k === 'o' && n) { cleanExports(); const { files } = exportImages(g.images); if (files[g.i]) { openExternal(files[g.i]); E.note = { t: T.imgFolder, until: Date.now() + 2500 }; } else E.note = { t: T.imgNoPrev, until: Date.now() + 2500 }; }
-  render();
+  else if (k === 'o' && n) { cleanExports(); const { files } = exportImages(g.images); if (files[g.i]) openerMessage(openExternal, files[g.i], T.imgFolder, T.imgOpenFailed).then(openerNote); else E.note = { t: T.imgNoPrev, until: Date.now() + 2500 }; }
+  if (g.pending && g.pending.i !== g.i) g.pending = false;
+  pruneGallery(g); render();
 }
 
 // Vista previa de los últimos mensajes de la conversación seleccionada (cuando no hay un chat abierto).
-const PREV = new Map();
+const PREV = new LRU(200);
 function previewFor(x) {
   const key = provider.isCodex ? x.id : x.file;
   const hit = PREV.get(key);
   if (hit && hit.m === x.mtime) return hit.msgs;
-  PREV.set(key, { m: x.mtime, msgs: null });
+  const entry = { m: x.mtime, msgs: null };
+  PREV.set(key, entry);
+  const finish = (msgs) => { entry.msgs = msgs; if (PREV.peek(key) === entry && active) render(); };
   if (provider.isCodex) {
-    codexHistory.previewSession(x, previewMsgs()).then((msgs) => {
-      PREV.set(key, { m: x.mtime, msgs }); if (active) render();
+    codexHistory().previewSession(x, previewMsgs()).then((msgs) => {
+      finish(msgs);
     }, () => {
-      PREV.set(key, { m: x.mtime, msgs: x.first ? [{ role: 'user', text: x.first }] : [] }); if (active) render();
+      finish(x.first ? [{ role: 'user', text: x.first }] : []);
     });
     return null;
   }
@@ -1395,8 +1620,7 @@ function previewFor(x) {
         }
       } finally { await fh.close(); }
     } catch { msgs = []; }
-    PREV.set(x.file, { m: x.mtime, msgs });
-    if (active) render();
+    finish(msgs);
   })();
   return null;
 }
@@ -1424,7 +1648,7 @@ function previewRows(msgs, width, height, info = '') {
 
 /** Título del panel del chat: proyecto › conversación  ⎇ rama */
 // ── Estadísticas de la conversación (mensajes, tokens, herramientas, modelo), en la fila del título del chat ──
-const STATS = new Map(); // archivo → { st, sum, at, busy, m, z }; solo se guardan las últimas conversaciones vistas
+const STATS = new LRU(12); // archivo → { st, sum, at, busy, m, z }; solo se guardan las últimas conversaciones vistas
 let sidIdx = { src: null, map: new Map() };
 /** Archivo de una conversación por su id (la lista se recorre una vez por escaneo). */
 function fileOfSid(sid) {
@@ -1440,8 +1664,7 @@ function chatStats(file) {
   if (provider.isCodex) return undefined;
   if (!file) return undefined;
   let e = STATS.get(file);
-  if (e) { STATS.delete(file); STATS.set(file, e); } // los más recientes al final
-  else { e = { st: stats.newState(), sum: null, at: 0, busy: false, m: -1, z: -1 }; STATS.set(file, e); if (STATS.size > 12) STATS.delete(STATS.keys().next().value); }
+  if (!e) { e = { st: stats.newState(), sum: null, at: 0, busy: false, m: -1, z: -1 }; STATS.set(file, e); }
   const now = Date.now();
   if (!e.busy && now - e.at > (e.sum ? 3000 : 0)) {
     e.at = now;
@@ -1483,6 +1706,7 @@ function headerRow(sh, width, sum) {
 }
 
 function renderEmbed() {
+  spinVisible = false;
   const { W, H, SW, GW, rw, rh, th } = embedLayout();
   if (W < 70 || H < 12) { process.stdout.write('\x1b[2J\x1b[H' + T.small); invalidate(); return; }
   const left = SW ? frameTree(SW, rh) : null;
@@ -1490,25 +1714,26 @@ function renderEmbed() {
   const rowsOut = [];
   // sin chat abierto: vista previa de la conversación seleccionada en la lista
   const selEnt = !sh && !S.help && !S.qs ? flatList()[S.c] : null;
-  const pvMsgs = selEnt && selEnt.t === 's' ? previewFor(selEnt.s) : null;
+  const pvMsgs = !cachePaint && selEnt?.t === 's' ? previewFor(selEnt.s) : null;
   const pvRows = pvMsgs && pvMsgs.length ? previewRows(pvMsgs, rw, th, T.prevInfo(ago(selEnt.s.mtime), pvMsgs.length)) : null;
   const hdr = sh || (selEnt && selEnt.t === 's' ? { project: selEnt.p.name, title: selEnt.s.title, branch: gitBranch(selEnt.p.cwd), file: selEnt.s.file } : null);
   const gRows = E.gallery ? galleryRows(rw, th) : null;
   const hv = !E.gallery && sh && sh.ready && E.hover && !E.hover.g.loading && E.hover.g.images.length ? E.hover : null;
   const pop = hv ? hoverPopup(hv, rw, th) : null;
+  if (gRows ? E.gallery.loading || E.gallery.pending : sh && (!sh.ready || (pop && hv.g.pending))) spinVisible = true;
   const popRow = (ty) => (pop && ty >= pop.top && ty < pop.top + pop.rows.length
     ? termRow(sh.term, ty, pop.left, selRange(ty, rw)) + pop.rows[ty - pop.top] + termRow(sh.term, ty, rw - pop.left - pop.bw, selRange(ty, rw), pop.left + pop.bw)
     : null);
   const div = (E.drag === 'side' || E.focus === 'right' ? C.accent : C.faint) + '│' + R;
   const gdiv = (E.drag === 'git' ? C.accent : C.faint) + '│' + R; // la línea que se está arrastrando se resalta
   const gitR = GW ? gitRows(GW, rh) : null;
+  const gd = E.gallery && (E.gallery.dec.get(E.gallery.i) || E.gallery.cache.get(E.gallery.i)?.result);
   for (let y = 0; y < rh; y++) {
     const ty = y - 2; // las 2 primeras filas del panel derecho son el título y su línea
-    const gd = E.gallery && E.gallery.dec.get(E.gallery.i);
     const right = gRows ? (y === 0 ? fit([[' ' + E.gallery.project, C.accent + C.bold], [' › ' + E.gallery.title, C.text],
         [E.gallery.images.length ? `   ▣ ${E.gallery.i + 1}/${E.gallery.images.length}` + (gd ? ` · ${gd.w}×${gd.h}` : '') : '', C.dim]], rw)
         : y === 1 ? C.faint + '─'.repeat(rw) + R : gRows[ty])
-      : y === 0 ? headerRow(hdr, rw, hdr ? chatStats(chatFile(hdr)) : undefined) : y === 1 ? C.faint + '─'.repeat(rw) + R
+      : y === 0 ? headerRow(hdr, rw, hdr && !cachePaint ? chatStats(chatFile(hdr)) : undefined) : y === 1 ? C.faint + '─'.repeat(rw) + R
       : sh && sh.ready ? (popRow(ty) || termRow(sh.term, ty, rw, selRange(ty, rw))) : sh ? loaderRow(ty, rw, th, sh.title) : pvRows ? pvRows[ty] : idleRow(ty, rw, th);
     rowsOut.push((left ? (left[y] || ' '.repeat(SW)) + div : '') + right + (gitR ? gdiv + gitR[y] : ''));
   }
@@ -1543,6 +1768,7 @@ function renderEmbed() {
     cur = `\x1b[${Math.min(th, b.cursorY + 1) + 2};${(SW ? SW + 1 : 0) + 1 + Math.min(rw - 1, b.cursorX)}H\x1b[?25h`;
   }
   process.stdout.write((changes || sx ? '\x1b[?2026h\x1b[?25l' + changes + sx : '\x1b[?25l') + cur + (changes || sx ? '\x1b[?2026l' : ''));
+  if (SW) profile.first('firstListRender');
 }
 
 function scheduleRender() {
@@ -1550,7 +1776,7 @@ function scheduleRender() {
   E.pend = setTimeout(() => { E.pend = null; render(); }, 16);
 }
 
-function embedLive() { S.live = new Set([...E.sessions.keys(), ...[...E.sessions.values()].map((x) => x.sid).filter(Boolean)]); }
+function embedLive() { invalidateView(); S.live = new Set([...E.sessions.keys(), ...[...E.sessions.values()].map((x) => x.sid).filter(Boolean)]); }
 
 function embedLaunch(project, session) {
   if (!fs.existsSync(project.cwd)) { flash(T.missing + ': ' + shortPath(project.cwd)); return; }
@@ -1561,13 +1787,18 @@ function embedLaunch(project, session) {
   if (ex) { const x = E.sessions.get(ex); x.unseen = false; E.shown = ex; E.focus = 'right'; render(); return; }
   const { pty, Terminal } = E.deps; const { rw, th } = embedLayout();
   const args = provider.launchArgs(session, extraArgs);
-  const win = WIN && !/\.exe$/i.test(bin);
+  if (WIN && !/\.(exe|com|cmd|bat)$/i.test(bin)) return flash(T.winUnsupported(shortPath(bin)));
+  const batch = WIN && /\.(cmd|bat)$/i.test(bin);
   const env = { ...process.env, HOPDECK_SKIP: '1', HOPDECK_INSIDE: '1', TERM: 'xterm-256color', COLORTERM: 'truecolor' };
   let p;
   try {
-    p = pty.spawn(win ? (process.env.ComSpec || 'cmd.exe') : bin, win ? ['/d', '/c', bin, ...args] : args,
+    p = pty.spawn(batch ? (process.env.ComSpec || 'cmd.exe') : bin, batch ? `/d /s /c "${cmdLine(bin, args)}"` : args,
       { name: 'xterm-256color', cols: rw, rows: th, cwd: project.cwd, env });
-  } catch (e) { flash(String(e.message).split('\n')[0]); return; }
+  } catch (e) {
+    flash(e.code === 'HOPDECK_CMD_LINE' ? T.winBadArgs : UNIX_PTY && /posix_spawnp failed/i.test(e.message)
+      ? spawnHelperHint(spawnHelper()) : String(e.message).split('\n')[0]);
+    return;
+  }
   const term = new Terminal({ cols: rw, rows: th, allowProposedApi: true, scrollback: 2000 });
   const sess = { p, term, cursorHidden: false, ready: false, lastData: Date.now(), quietUntil: 0, working: false, busy: false, unseen: false, title: session ? session.title : T.newChat, t0: Date.now(), project: project.name, cwd: project.cwd, sid: session ? session.id : null, closing: false, branch: gitBranch(project.cwd) };
   if (provider.isCodex) sess.knownIds = new Set(project.sessions.map((s) => s.id));
@@ -1578,9 +1809,9 @@ function embedLaunch(project, session) {
   p.onData((d) => {
     if (Date.now() >= sess.quietUntil) sess.lastData = Date.now(); // lo que Claude repinta justo tras redimensionar no es trabajo
     // "listo" = ya hay texto visible. En Windows ConPTY manda secuencias de control al arrancar, antes de que Claude dibuje nada.
-    term.write(d, () => { if (!sess.ready && hasContent(term)) sess.ready = true; if (E.shown === key) scheduleRender(); });
+    term.write(d, () => { if (!sess.ready && hasContent(term)) sess.ready = true; if (background?.focused === false) background.update(); if (E.shown === key) scheduleRender(); });
   });
-  setTimeout(() => { if (!sess.ready) { sess.ready = true; if (E.shown === key) scheduleRender(); } }, 20000); // por si el chat nunca imprime
+  setTimeout(() => { if (!sess.ready) { sess.ready = true; if (E.shown === key) scheduleRender(); } }, 20000).unref(); // por si el chat nunca imprime
   p.onExit((ev) => {
     const code = ev && ev.exitCode;
     if ((code || !sess.ready) && !sess.closing) flash(T.exited(code || 0));
@@ -1622,7 +1853,12 @@ function selText(sh, sl) {
 function copySelection(sh) {
   const sl = E.sel; E.sel = null; stopSelScroll();
   const t = sl && sh ? selText(sh, sl) : '';
-  if (t) { copyText(t); E.note = { t: T.copied(t.length), until: Date.now() + 3000 }; }
+  if (t) copyText(t).then((result) => {
+    E.note = { t: result === 'ok' ? T.copied(t.length) : result === 'missing' && process.platform === 'linux' && !isWSL()
+      ? T.copyNoTool(!!process.env.WAYLAND_DISPLAY) : T.copyFailed,
+      until: Date.now() + 3000 };
+    if (active) render();
+  });
 }
 
 // Al arrastrar contra el borde de arriba o de abajo, el chat se desplaza solo (aunque el ratón se quede quieto) y la selección sigue.
@@ -1643,17 +1879,6 @@ function selEdge(sh, row) {
   if (dir && sh.term.buffer.active.type !== 'alternate') { if (!selTimer) { selTimer = setInterval(selScrollTick, 60); selScrollTick(); } }
   else if (selTimer) { clearInterval(selTimer); selTimer = null; }
 }
-/** Copia al portapapeles: OSC 52 (la mayoría de terminales) + comando del sistema como respaldo. */
-function copyText(t) {
-  if (process.env.HOPDECK_COPY_LOG) { try { fs.appendFileSync(process.env.HOPDECK_COPY_LOG, JSON.stringify(t) + '\n'); } catch { /* */ } return; } // pruebas: se anota en un archivo y no se toca el portapapeles
-  try { process.stdout.write(`\x1b]52;c;${Buffer.from(t).toString('base64')}\x07`); } catch { /* */ }
-  const run = (cmd, args) => { try { const c = cp.spawn(cmd, args, { stdio: ['pipe', 'ignore', 'ignore'] }); c.on('error', () => {}); c.stdin.on('error', () => {}); c.stdin.end(t); } catch { /* */ } };
-  if (process.platform === 'darwin') run('pbcopy', []);
-  else if (WIN) run('powershell', ['-NoProfile', '-Command', '[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())']);
-  else if (process.env.WAYLAND_DISPLAY) run('wl-copy', []);
-  else run('xclip', ['-selection', 'clipboard']);
-}
-
 function scrollSession(sh, lines) { // lines > 0 = hacia arriba
   if (!sh || sh.term.buffer.active.type === 'alternate') return;
   sh.term.scrollLines(-lines);
@@ -1703,7 +1928,7 @@ function sidebarMouse(b, x, y, type, rows = process.stdout.rows || 30) {
   if (flatList()[i]) { S.c = i; return onKeyTree('\r'); }
 }
 
-function onMouse(b, x, y, type) {
+function onMouse(b, x, y, type, movedBetweenFrames = false) {
   if (E.gallery) return;
   const { SW, GW, rw, rh, th } = embedLayout();
   const sh = E.sessions.get(E.shown);
@@ -1738,7 +1963,7 @@ function onMouse(b, x, y, type) {
   // celda del chat bajo el ratón; `y` es la línea del historial (ver selRange), así que sirve aunque el chat esté desplazado
   const cell = () => { const L = embedLayout(); return { x: clamp(x - x0, 0, L.rw - 1), y: sh.term.buffer.active.viewportY + clamp(y - 3, 0, L.th - 1) }; };
   if ((b & 32) && (b & 3) === 0) { // arrastre
-    if (E.sel && E.sel.down && sh) { E.sel.b = cell(); if (E.sel.a.x !== E.sel.b.x || E.sel.a.y !== E.sel.b.y) E.sel.moved = true; selEdge(sh, y - 3); render(); }
+    if (E.sel && E.sel.down && sh) { E.sel.b = cell(); if (movedBetweenFrames || E.sel.a.x !== E.sel.b.x || E.sel.a.y !== E.sel.b.y) E.sel.moved = true; selEdge(sh, y - 3); render(); }
     return;
   }
   if (type === 'm') { // soltar
@@ -1750,7 +1975,7 @@ function onMouse(b, x, y, type) {
       if (sh && sh.ready) {
         const row = sl.a.y - sh.term.buffer.active.viewportY, hit = imageMarkerAt(sh.term, row, sl.a.x);
         if (hit) openMarkerImage(sh, hit.n, row);
-        else { const url = urlAt(sh.term, row, sl.a.x); if (url && openUrl(url)) E.note = { t: T.linkOpened, until: Date.now() + 2500 }; }
+        else { const url = urlAt(sh.term, row, sl.a.x); if (url) openerMessage(openUrl, url, T.linkOpened, T.linkFailed).then(openerNote); }
       }
       return render();
     }
@@ -1785,27 +2010,26 @@ function hasContent(term) {
   return false;
 }
 
-function embedInput(s) {
+function embedInput(s, write) {
   if (E.sel && !E.sel.down) { // copiar/Esc actúan sobre la selección sin llegar al chat
     if (isCopyKey(s)) { copySelection(E.sessions.get(E.shown)); return render(); }
     if (s === '\x1b') { E.sel = null; E.note = null; return render(); }
   }
   stopSelScroll(); E.sel = null; E.hover = null;
-  if (s === '\x1bOP' || s === '\x1b[11~' || s === '\x1b[1;1P') { E.focus = 'left'; if (E.hideSide) { E.hideSide = false; embedResize(); } else render(); return; }
   const sh = E.sessions.get(E.shown);
   const b = sh.term.buffer.active, scrolled = b.baseY > b.viewportY;
-  const page = Math.max(1, Math.floor(embedLayout().th / 2));
-  if (s === '\x1b[5~' || s === '\x1b[5;2~') { scrollSession(sh, page); return render(); }
-  if (s === '\x1b[6~' || s === '\x1b[6;2~') { scrollSession(sh, -page); return render(); }
+  const paging = /^\x1b\[([56])(?:;2)?~$/.exec(s);
+  if (paging) { scrollSession(sh, Math.max(1, Math.floor(embedLayout().th / 2)) * (paging[1] === '5' ? 1 : -1)); return render(); }
   if (scrolled && (s === '\x1b[F' || s === '\x1b[4~' || s === '\x1bOF')) { sh.term.scrollToBottom(); return render(); }
   if (scrolled) { sh.term.scrollToBottom(); render(); }
   let d = s;
   // Ctrl+V → Alt+V: en Windows Claude Code pega imágenes con Alt+V; así funciona el atajo de siempre.
   if (WIN && d === '\x16') d = '\x1bv';
-  if (!sh.term.modes.bracketedPasteMode) d = d.replace(/\x1b\[20[01]~/g, '');
-  if (sh.term.modes.applicationCursorKeysMode) d = d.replace(/\x1b\[([ABCDHF])/g, '\x1bO$1');
+  if (s.startsWith(PASTE) && s.endsWith(END)) {
+    if (!sh.term.modes.bracketedPasteMode) d = s.slice(PASTE.length, -END.length);
+  } else if (sh.term.modes.applicationCursorKeysMode) d = d.replace(/^\x1b\[([ABCDHF])$/, '\x1bO$1');
   if (d.includes('\r')) { sh.busy = true; if (!sh.sid) { clearTimeout(sh.linkT); sh.linkT = setTimeout(() => reloadAsync(null, true), 4000); } } // se envió un mensaje: avisar cuando termine
-  try { sh.p.write(d); } catch { /* cerrado */ }
+  write(sh, d);
 }
 
 /** Aviso de escritorio cuando un chat termina mientras miras otra cosa. */
@@ -1843,6 +2067,7 @@ function closeChat(key) {
     S.confirmClose = { key, until: Date.now() + 4000 }; return flash(T.confirmClose);
   }
   S.confirmClose = null; x.closing = true;
+  if (WIN) killTree(x.p.pid);
   try { x.p.kill(); } catch { /* ya terminó */ }
   flash(T.closed(x.title));
 }
@@ -1862,11 +2087,13 @@ function showsBusy(term) {
   return false;
 }
 
+const chatWorking = (x, now) => x.ready && now - x.lastData < 1200 && (process.env.HOPDECK_BUSY === 'output' || showsBusy(x.term));
+
 function pollChats() {
   const now = Date.now(); let changed = false;
   for (const [key, x] of E.sessions) {
     // HOPDECK_BUSY=output devuelve el criterio antiguo (cualquier salida reciente) por si una versión de Claude cambia ese texto
-    const working = x.ready && now - x.lastData < 1200 && (process.env.HOPDECK_BUSY === 'output' || showsBusy(x.term));
+    const working = chatWorking(x, now);
     if (x.working && !working && x.busy) {
       x.busy = false;
       if (E.shown !== key || E.focus !== 'right') { x.unseen = true; E.note = { t: '✔ ' + x.project + ' › ' + x.title, until: now + 6000 }; process.stdout.write('\x07'); notifyDesktop(x.project + ' › ' + x.title); }
@@ -1875,9 +2102,8 @@ function pollChats() {
     if (x.unseen && E.shown === key && E.focus === 'right') { x.unseen = false; changed = true; }
   }
   if (E.note && E.note.until < now) { E.note = null; changed = true; }
-  if (changed) { if (x_any(E)) ensureSpin(); render(); }
+  if (changed) { if (needsSpin()) ensureSpin(); render(); }
 }
-const x_any = (e) => [...e.sessions.values()].some((x) => x.working);
 
 function embedResize() {
   invalidate(); stopSelScroll(); E.sel = null; // al cambiar el ancho las líneas se reajustan: la selección ya no marcaría lo mismo
@@ -1886,20 +2112,22 @@ function embedResize() {
   render();
 }
 
+function killTree(...pids) {
+  const ids = pids.filter((pid) => Number.isInteger(pid) && pid > 0);
+  if (!ids.length) return;
+  try { cp.spawnSync('taskkill.exe', [...ids.flatMap((pid) => ['/PID', String(pid)]), '/T', '/F'],
+    { stdio: 'ignore', windowsHide: true, timeout: 5000 }); } catch { /* */ }
+}
 function embedKillAll() {
-  if (WIN) {
-    // node-pty enumerates console processes asynchronously before killing them. quit()
-    // exits immediately, so that enumeration may never finish and leave ConPTY open.
-    // Stop all owned process trees before releasing the PTYs and exiting the hub.
-    const pids = [...E.sessions.values()].map((sess) => sess.p.pid).filter((pid) => Number.isInteger(pid) && pid > 0);
-    if (pids.length) {
-      try {
-        cp.spawnSync('taskkill.exe', [...pids.flatMap((pid) => ['/PID', String(pid)]), '/T', '/F'],
-          { stdio: 'ignore', windowsHide: true, timeout: 5000 });
-      } catch { /* still release the PTYs below */ }
+  // quit() puede salir antes de que node-pty termine de enumerar los procesos de ConPTY.
+  if (WIN) killTree(...[...E.sessions.values()].map((sess) => sess.p.pid));
+  for (const { p } of E.sessions.values()) {
+    if (!WIN && Number.isInteger(p.pid) && p.pid > 0) {
+      // node-pty's kill() signals only the session leader on POSIX.
+      try { process.kill(-p.pid, 'SIGHUP'); continue; } catch { /* sin grupo */ }
     }
+    try { p.kill(); } catch { /* */ }
   }
-  for (const sess of E.sessions.values()) { try { sess.p.kill(); } catch { /* */ } }
 }
 
 // Redibujado diferencial: solo se reescriben las filas que cambiaron desde el último cuadro.
@@ -1917,39 +2145,77 @@ function diffRows(rows) {
 
 function render() {
   if (!active) return;
-  if (EMBED) return renderEmbed();
+  if (EMBED) { if (!profile.enabled) return renderEmbed(); const started = profile.now(); renderEmbed(); profile.frame(started); return; }
   const cols = process.stdout.columns || 100, rows = process.stdout.rows || 30;
   const lines = SIDEBAR ? frameTree(cols, rows) : frame(cols, rows);
   const full = [];
   for (let i = 0; i < rows; i++) full.push(lines[i] || ' '.repeat(cols));
   const out = diffRows(full);
   if (out) process.stdout.write(out);
+  if (SIDEBAR ? cols >= 24 && rows >= 8 : cols >= 60 && rows >= 12) profile.first('firstListRender');
 }
 
 // ───────────────────────── terminal ─────────────────────────
-let active = false;
+let active = false, idleCursor = false, hubInput;
+const terminalReset = '\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?25h\x1b[?1049l' + R;
+function safely(fn) { try { fn(); } catch { /* */ } }
+// sync: al salir por una señal o un fallo se escribe directamente al descriptor (el proceso termina enseguida);
+// en leave() se usa el stream para no adelantarse a un cuadro aún en cola (en Windows el TTY puede ser asíncrono).
+function restoreTerminal(sync = false) {
+  const reset = active ? terminalReset : idleCursor ? '\x1b[?25h' : '';
+  active = idleCursor = false;
+  safely(() => hubInput?.reset());
+  safely(() => embeddedMouse.close());
+  if (reset) safely(() => (sync ? fs.writeSync(process.stdout.fd, reset) : process.stdout.write(reset)));
+  if (process.stdin.isRaw) safely(() => process.stdin.setRawMode(false));
+  safely(() => process.stdin.pause());
+}
 function enter() {
   if (active) return; active = true; invalidate();
-  process.stdout.write('\x1b[?1049h\x1b[?25l\x1b[2J' + ((EMBED || SIDEBAR) && E.mouse ? mouseModes(true) : '') + (EMBED && process.env.HOPDECK_SIXEL !== '0' ? '\x1b[c\x1b[16t' : '')); // consulta: ¿admite imágenes (Sixel)? ¿qué tamaño tiene una celda?
+  profile.first('enter');
+  process.stdout.write('\x1b[?1049h\x1b[?25l\x1b[2J' + ((EMBED || SIDEBAR) && E.mouse ? mouseModes(true) : '') + (EMBED && process.env.HOPDECK_SIXEL !== '0' ? '\x1b[c\x1b[16t' : '') + (EMBED || SIDEBAR ? '\x1b[?1004h' : '')); // consulta: ¿admite imágenes (Sixel)? ¿qué tamaño tiene una celda?
   process.stdin.setRawMode(true); process.stdin.resume();
 }
-function leave() {
-  if (!active) return; active = false;
-  process.stdout.write(((EMBED || SIDEBAR) ? mouseModes(false) : '') + '\x1b[?25h\x1b[?1049l' + R);
-  try { process.stdin.setRawMode(false); } catch { /* */ }
-  process.stdin.pause();
+function leave() { if (active) restoreTerminal(); }
+function createShutdown({ restore, cleanup, report, exit }) {
+  let started = false;
+  return (code = 0, ...crash) => {
+    if (started) return;
+    started = true;
+    safely(restore);
+    for (const step of cleanup) safely(step);
+    if (crash.length) safely(() => report(crash[0]));
+    safely(() => exit(code));
+  };
 }
-function quit(code = 0) {
-  codexHistory.close();
-  cleanExports();
-  if (EMBED || SIDEBAR) rememberState();
-  if (EMBED) embedKillAll();
-  if (SIDEBAR) { try { tmux('kill-server'); } catch { /* ya cerrado */ } }
-  leave(); process.exit(code);
+let shuttingDown = false;
+const quit = createShutdown({
+  restore: () => { shuttingDown = true; restoreTerminal(true); },
+  cleanup: [
+    cleanExports,
+    () => imageWorker.close(),
+    () => background?.close(),
+    () => { if (EMBED || SIDEBAR) rememberState(); },
+    () => { if (EMBED) embedKillAll(); },
+    closeCodexHistory,
+    closeClaudeHistory,
+    cacheSave,
+  ],
+  report: (error) => fs.writeSync(process.stderr.fd, String(error?.stack || error) + '\n'),
+  exit: (code) => {
+    if (SIDEBAR) safely(() => tmux('kill-session', '-t', '=' + sessionName()));
+    process.exit(code);
+  },
+});
+function watchShutdown() {
+  process.on('SIGTERM', () => quit(143));
+  process.on('SIGHUP', () => quit(129));
+  process.on('uncaughtException', (error) => quit(1, error));
+  process.on('unhandledRejection', (error) => quit(1, error));
 }
 
 function load(keepKey) {
-  S.projects = scan();
+  replaceProjects(scan());
   if (keepKey) { const i = S.projects.findIndex((p) => p.key === keepKey); if (i >= 0) S.pi = i; }
 }
 
@@ -1973,7 +2239,7 @@ async function launch(project, session) {
   if (!findClaude(provider.id)) {
     if (settingUpProvider) return;
     settingUpProvider = true;
-    const wasActive = active; leave(); codexHistory.close();
+    const wasActive = active; leave(); closeCodexHistory();
     let ready = false;
     try { ready = await ensureSelectedProvider(); }
     catch (error) { process.stdout.write(clean(error.message) + '\n'); }
@@ -1985,6 +2251,7 @@ async function launch(project, session) {
   if (!fs.existsSync(project.cwd)) { flash(T.missing + ': ' + shortPath(project.cwd)); return; }
   const bin = findClaude(provider.id);
   if (!bin) { flash(T.noClaude); return; }
+  if (WIN && !/\.(exe|com|cmd|bat)$/i.test(bin)) return flash(T.winUnsupported(shortPath(bin)));
   leave();
   process.stdout.write('\x1b[2J\x1b[H');
   const args = provider.launchArgs(session, extraArgs);
@@ -1992,13 +2259,14 @@ async function launch(project, session) {
   const onInt = () => { /* Ctrl-C es del proceso hijo */ };
   process.on('SIGINT', onInt);
   let res;
-  if (WIN && /\.(cmd|bat)$/i.test(bin)) { // los .cmd necesitan shell: una sola cadena evita DEP0190
-    const q = (x) => (/^[\w.:\\/=@-]+$/.test(x) ? x : `"${x.replace(/"/g, '\\"')}"`);
-    res = cp.spawnSync([`"${bin}"`, ...args.map(q)].join(' '), { ...opts, shell: true });
-  } else res = cp.spawnSync(bin, args, opts);
+  try {
+    res = WIN && /\.(cmd|bat)$/i.test(bin)
+      ? cp.spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${cmdLine(bin, args)}"`], { windowsVerbatimArguments: true, ...opts })
+      : cp.spawnSync(bin, args, opts);
+  } catch (error) { res = { error }; }
   process.removeListener('SIGINT', onInt);
   if (res.error) {
-    process.stdout.write(`\n${C.warn}${res.error.message}${R}\n${C.dim}${T.pressKey}${R}\n`);
+    process.stdout.write(`\n${C.warn}${res.error.code === 'HOPDECK_CMD_LINE' ? T.winBadArgs : res.error.message}${R}\n${C.dim}${T.pressKey}${R}\n`);
     process.stdin.setRawMode(true); process.stdin.resume();
     process.stdin.once('data', () => { process.stdin.setRawMode(false); process.stdin.pause(); back(project.key); });
     return;
@@ -2057,8 +2325,8 @@ function onKey(raw) {
       return launch(cur.p, S.si === 0 ? null : cur.ss[S.si - 1]);
     case 'n': if (cur) return launch(cur.p, null); break;
     case '/': S.searching = true; S.focus = 0; break;
-    case 'r': reloadAsync(() => { const i = view().findIndex((x) => cur && x.p.key === cur.p.key); if (i >= 0) S.pi = i; }); break;
-    case 'H': S.showHidden = !S.showHidden; break;
+    case 'r': reloadKeep(); break;
+    case 'H': S.showHidden = !S.showHidden; invalidateView(); break;
     case 'p': case 'x':
       if (cur) {
         const pr = cur.p; toggleProject(pr, k === 'p' ? 'pinned' : 'hidden');
@@ -2083,11 +2351,68 @@ function splash(done, total) {
   art.forEach((_, j) => { out += `\x1b[${top + j};1H${mascotRow(art, j, c)}`; });
   lines.forEach(([st, t], i) => { out += `\x1b[${top + art.length + gap + i};${Math.max(1, Math.floor((c - strW(t)) / 2) + 1)}H${st}${t}${R}`; });
   process.stdout.write(out);
+  profile.first('firstRender');
+}
+
+const FKEY = {
+  '\x1bOP': 1, '\x1b[11~': 1, '\x1b[1;1P': 1, '\x1bOQ': 2, '\x1b[12~': 2, '\x1b[1;1Q': 2,
+  '\x1bOR': 3, '\x1b[13~': 3, '\x1b[1;1R': 3, '\x1bOS': 4, '\x1b[14~': 4, '\x1b[1;1S': 4,
+  '\x1b[15~': 5, '\x1b[17~': 6, '\x1b[18~': 7, '\x1b[19~': 8, '\x1b[20~': 9,
+};
+function consumeTermReply(s) {
+  return /^\x1b\[(?:\?[0-9;]*c|6;\d+;\d+t)$/.test(s) && !parseTermReplies(s, E);
+}
+const embeddedMouse = coalesceMouse((...event) => { if (active) onMouse(...event); });
+function dispatchInput(tokens) {
+  let chat = null, outgoing = [];
+  const flush = () => {
+    if (outgoing.length) { try { chat.p.write(outgoing.join('')); } catch { /* cerrado */ } outgoing = []; }
+  };
+  const write = (sh, s) => { if (sh !== chat) { flush(); chat = sh; } outgoing.push(s); };
+  const listKey = SIDEBAR || EMBED ? onKeyTree : onKey;
+  for (const token of tokens) {
+    if (!active) break;
+    const s = /^\x1b\[\[[A-E]$/.test(token) ? normalizeKeys(token) : token;
+    const f = FKEY[s], right = EMBED && E.focus === 'right' && E.sessions.has(E.shown);
+    if (EMBED && consumeTermReply(s)) continue;
+    const mouse = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(s);
+    if (mouse) { flush(); if (EMBED || SIDEBAR) (EMBED ? embeddedMouse : sidebarMouse)(+mouse[1], +mouse[2], +mouse[3], mouse[4]); continue; }
+    if (s === '\x1b[I' || s === '\x1b[O') {
+      flush();
+      const focused = s === '\x1b[I', caughtUp = background?.focus(focused);
+      if (SIDEBAR && focused && !caughtUp) listKey(s);
+      continue;
+    }
+    if ((EMBED || SIDEBAR) && f === 3) { flush(); CFG.mouse = !E.mouse; saveCfg(); setMouse(!E.mouse); continue; }
+    if (EMBED && E.gallery) { galleryKey(f === 7 ? '\x1b[18~' : s); continue; }
+    if (EMBED && f) {
+      flush();
+      if (f === 1) {
+        if (right) { stopSelScroll(); E.sel = null; E.hover = null; E.focus = 'left'; if (E.hideSide) { E.hideSide = false; embedResize(); } else render(); }
+      } else if (f === 2) listKey('\x1bOQ');
+      else if (f === 4) { E.hideSide = !E.hideSide && E.sessions.has(E.shown); E.focus = E.hideSide ? 'right' : 'left'; embedResize(); }
+      else if (f === 5) { E.focus = 'left'; E.hideSide = false; S.qs = { q: '', pc: 0, i: 0, off: 0 }; embedResize(); }
+      else if (f === 6) listKey('\x1b[17~');
+      else if (f === 7) openGalleryShown();
+      else if (f === 8) toggleGit();
+      else if (f === 9) toggleTheme();
+      continue;
+    }
+    if (right) { embedInput(s, write); continue; }
+    flush();
+    if (s.startsWith(PASTE)) {
+      if (s.endsWith(END) && (S.prompt !== null || S.searching || S.qs || S.fb?.filt)) {
+        for (const ch of s.slice(PASTE.length, -END.length)) if (printable(ch)) listKey(ch);
+      }
+    } else if (!/^\x1b[^\x00-\x1f\x7f]$/u.test(s)) listKey(s); // Alt+tecla no es Esc
+  }
+  flush();
 }
 
 async function run() {
   if (!process.stdin.isTTY || !process.stdout.isTTY) { printList(); return; }
   if (!SIDEBAR && process.env.HOPDECK_INSIDE) { console.log(T.inside); return; }
+  watchShutdown();
   if (!SIDEBAR) {
     if (process.env.HOPDECK_WELCOME_DONE) { CFG.welcomeSeen = true; saveCfg(); }
     await showWelcome({ config: CFG, save: saveCfg, lang: LANG,
@@ -2105,63 +2430,65 @@ async function run() {
     if (!await ensureSelectedProvider()) { if (!providerSetup.canPrompt()) process.exitCode = 1; return; }
   }
   if (!SIDEBAR) await offerShortcut(); // primera vez: ¿quieres que `claude` abra Hopdeck?
+  const nestedTmux = !SIDEBAR && !WIN && !!process.env.HOPDECK_TMUX && !!process.env.TMUX;
   if (!SIDEBAR) {
-    // Por defecto se usa el terminal integrado (vista previa al pasar el cursor, imágenes). tmux solo con HOPDECK_TMUX=1,
-    // o como alternativa si el terminal integrado no está disponible.
-    const tmuxOk = !WIN && !process.env.HOPDECK_NOTMUX && !process.env.HOPDECK_EMBED && hasTmux();
-    if (tmuxOk && process.env.HOPDECK_TMUX) return bootstrap();
-    if (!process.env.HOPDECK_NOEMBED) { E.deps = loadDeps(); EMBED = !!E.deps; }
-    if (!EMBED && tmuxOk) return bootstrap();
+    const env = process.env;
+    let tmuxVersion = env.HOPDECK_TMUX && !nestedTmux ? installedTmux() : null;
+    if (env.HOPDECK_TMUX && canUseTmux(env, tmuxVersion)) return bootstrap();
+    if (!env.HOPDECK_NOEMBED) E.deps = loadDeps();
+    if (!E.deps && !env.HOPDECK_TMUX) tmuxVersion = installedTmux(); // sin node-pty, tmux es la alternativa
+    const mode = tmuxMode({ env, tmuxVersion, deps: E.deps });
+    if (mode === 'tmux') return bootstrap();
+    EMBED = mode === 'embedded';
   }
-  process.on('exit', () => { if (active) { try { process.stdout.write('\x1b[?1000l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[?1049l'); } catch { /* */ } } });
-  process.on('SIGTERM', () => quit(0));
+  const pollHistory = (catchUp = false) => {
+    if (reloading || (!catchUp && (S.loading || S.searching || S.query || S.prompt !== null || S.help))) return;
+    void reloadAsync(null, true, { incremental: true });
+  };
+  background = createBackground({ reload: pollHistory, reloadMs: profile.reloadMs, poll: EMBED ? pollChats : null,
+    working: () => {
+      const now = Date.now();
+      for (const x of E.sessions.values()) if (x.working || chatWorking(x, now)) return true;
+      return false;
+    },
+    git: EMBED ? () => { if (active && E.git && embedLayout().GW) { const cwd = gitCwd(); if (cwd) gitInfo(cwd, true); } } : null });
+  let inputReady = false;
+  hubInput = createInput({ onFlush: (tokens) => { if (active && inputReady) dispatchInput(tokens); } });
+  process.stdin.on('data', (buf) => {
+    if (!active) return;
+    const tokens = hubInput.feed(buf);
+    if (inputReady) dispatchInput(tokens);
+    else for (const token of tokens) {
+      if (token === '\x1b[I' || token === '\x1b[O') background.focus(token === '\x1b[I');
+      else if (EMBED) consumeTermReply(token);
+    }
+  });
   enter();
-  splash(0, 0);
-  const tick = setInterval(() => { frameN++; splash(prog[0], prog[1]); }, 90);
-  const prog = [0, 0];
-  try { S.projects = await scanAsync((d, t) => { prog[0] = d; prog[1] = t; }); }
-  finally { clearInterval(tick); invalidate(); }
+  const cached = provider.isCodex ? null : hist.projectsFromCache();
+  const warm = cached !== null;
+  if (warm) { replaceProjects(finishScan(cached)); scanLoading = true; ensureSpin(); }
+  else {
+    splash(0, 0);
+    const prog = [0, 0];
+    const tick = setInterval(() => { frameN++; splash(prog[0], prog[1]); }, 90);
+    try { replaceProjects(await scanAsync((d, t) => { prog[0] = d; prog[1] = t; })); }
+    finally { clearInterval(tick); invalidate(); }
+  }
   if (SIDEBAR || EMBED) {
     S.open = S.projects[0] && S.projects[0].key;
     restoreState();
-    if (SIDEBAR) { process.stdout.write('\x1b[?1004h'); setInterval(refreshLive, 2000); }
+    if (SIDEBAR) setInterval(refreshLive, 2000).unref();
   }
   process.stdout.on('resize', EMBED ? embedResize : () => { invalidate(); render(); });
-  if (EMBED) setInterval(pollChats, 400);
-  if (EMBED) setInterval(() => { if (active && E.git && embedLayout().GW) scheduleRender(); }, 4000); // el panel de git se refresca solo
-  setInterval(() => { // lista siempre al día
-    if (S.loading || reloading || S.searching || S.query || S.prompt !== null || S.help) return;
-    if (SIDEBAR || EMBED) { const e = flatList()[S.c]; reloadAsync(() => { if (!e) return; const i = flatList().findIndex((x) => x.t === e.t && x.p.key === e.p.key && (e.t !== 's' || x.s.id === e.s.id)); if (i >= 0) S.c = i; }, true); }
-    else { const cur = view()[S.pi]; reloadAsync(() => { if (!cur) return; const i = view().findIndex((v) => v.p.key === cur.p.key); if (i >= 0) S.pi = i; }, true); }
-  }, 20000);
-  process.stdin.on('data', (buf) => {
-    if (!active) return;
-    let s = normalizeKeys(buf.toString('utf8'));
-    if (EMBED) { s = parseTermReplies(s, E); if (!s) return; } // respuestas del terminal a las consultas del arranque
-    if (EMBED) {
-      s = s.replace(/\x1b\[<(\d+);(\d+);(\d+)([Mm])/g, (m, b, x, y, t) => { onMouse(+b, +x, +y, t); return ''; });
-      if (!s) return;
-      if (s === '\x1bOR' || s === '\x1b[13~') { CFG.mouse = !E.mouse; saveCfg(); return setMouse(!E.mouse); }
-      if (E.gallery) { for (const k of parseKeys(s)) galleryKey(k); return; }
-      if (s === '\x1b[17~' && E.focus === 'right') return closeChat(E.shown);
-      if (s === '\x1b[18~') return openGalleryShown();
-      if (s === '\x1b[19~') return toggleGit();
-      if (s === '\x1b[20~') return toggleTheme();
-      if (s === '\x1b[15~') { E.focus = 'left'; if (E.hideSide) E.hideSide = false; S.qs = { q: '', pc: 0, i: 0, off: 0 }; return embedResize(); }
-      if (s === '\x1bOS' || s === '\x1b[14~') {
-        E.hideSide = !E.hideSide && E.sessions.has(E.shown);
-        E.focus = E.hideSide ? 'right' : 'left'; return embedResize();
-      }
-    }
-    if (SIDEBAR) { // modo tmux: eventos de ratón de la lista y F3 para apagar/encender el ratón
-      s = s.replace(/\x1b\[<(\d+);(\d+);(\d+)([Mm])/g, (m, b, x, y, t) => { sidebarMouse(+b, +x, +y, t); return ''; });
-      if (!s) return;
-      if (s === '\x1bOR' || s === '\x1b[13~') { CFG.mouse = !E.mouse; saveCfg(); return setMouse(!E.mouse); }
-    }
-    if (EMBED && E.focus === 'right' && E.sessions.has(E.shown)) return embedInput(s);
-    for (const k of parseKeys(s)) (SIDEBAR || EMBED ? onKeyTree : onKey)(k);
-  });
-  render();
+  background.start();
+  inputReady = true;
+  cachePaint = warm;
+  if (nestedTmux) flash(EMBED ? T.tmuxNested : T.tmuxNestedFull);
+  else render();
+  cachePaint = false;
+  profile.baseline();
+  if (warm) void reloadAsync(null, false, { startup: true });
+  if (!provider.isCodex) historyScanner.watchProjects(pollHistory);
 }
 
 function doctor() {
@@ -2170,21 +2497,36 @@ function doctor() {
   console.log(`\n  ${C.brand}${C.bold}» Hop${R}${C.text}${C.bold}deck doctor${R}  ${C.dim}v${VERSION}${R}\n`);
   if (parseInt(process.versions.node, 10) < 22) bad(T.dcNodeOld(process.version), T.dcNodeOldHint);
   else ok(`Node ${process.version} · ${process.platform} ${process.arch}`);
-  const histDir = shortPath(provider.isCodex ? codexHistory.CONFIG_DIR : path.join(CONFIG_DIR, 'projects'));
+  const histDir = shortPath(provider.isCodex ? codexHistory().CONFIG_DIR : path.join(CONFIG_DIR, 'projects'));
   const bin = findClaude(provider.id);
   bin ? ok(T.dcClaude(shortPath(bin))) : bad(T.dcNoClaude, provider.isCodex ? 'npm install -g @openai/codex' : WIN ? T.dcInstallWin : T.dcInstallUnix);
   try {
-    const n = provider.isCodex ? (bin ? codexHistory.scanSync().length : 0) : projectDirs().length;
+    const n = provider.isCodex ? (bin ? codexHistory().scanSync().length : 0) : projectDirs().length;
     n ? ok(T.dcHist(n, histDir)) : bad(T.dcNoHist(histDir), T.dcNoHistHint);
   } catch (err) { bad(clean(err.message), 'codex app-server'); }
-  const tm = !WIN && hasTmux();
-  const deps = loadDeps();
-  if (tm) ok(T.dcTmux);
-  else if (deps) ok(T.dcEmbed);
-  else bad(T.dcNone, WIN ? T.dcNoneWin : T.dcNoneUnix);
+  const env = process.env, tmuxVersion = installedTmux(), deps = loadDeps();
+  const mode = tmuxMode({ env, tmuxVersion, deps });
+  if (mode === 'tmux') ok(T.dcTmux);
+  else if (mode === 'embedded') ok(T.dcEmbed + (canUseTmux(env, tmuxVersion) ? ' · ' + T.dcTmuxOpt : ''));
+  else ok(T.dcNone);
+  if (tmuxVersion && !canUseTmux({}, tmuxVersion)) bad(T.dcTmuxOld);
+  if (!WIN && env.TMUX && env.HOPDECK_TMUX) ok(mode === 'embedded' ? T.tmuxNested : T.tmuxNestedFull);
+  if (deps && UNIX_PTY) {
+    const helper = spawnHelper();
+    if (helper) {
+      try { fs.accessSync(helper, fs.constants.X_OK); ok(T.dcPtyHelper); }
+      catch { bad(T.dcPtyHelperBad, spawnHelperHint(helper)); }
+    } else if (process.platform === 'darwin') bad(T.dcPtyHelperBad, spawnHelperHint(helper));
+  }
   let wrapped = false;
-  for (const t of targets()) { try { const txt = fs.readFileSync(t.file, 'utf8'); if (txt.includes(MARK_A) && txt.includes('hopdeck --provider codex')) wrapped = true; } catch { /* */ } }
+  for (const t of targets()) { try { const { text: txt } = readText(t.file); if (txt.includes(MARK_A) && txt.includes('hopdeck --provider codex')) wrapped = true; } catch { /* */ } }
   wrapped ? ok(T.dcShort) : bad(T.dcNoShort, findClaude('hopdeck') ? T.dcNoShortHint : T.dcNoCmdHint); // sin el comando en el PATH, "hopdeck shortcut on" no existe todavía
+  if (WIN) {
+    try {
+      const policy = cp.execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Get-ExecutionPolicy'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 }).trim();
+      if (/^(Restricted|AllSigned)$/i.test(policy)) bad(T.dcPolicy(policy), T.dcPolicyHint);
+    } catch { /* */ }
+  }
   ok(T.dcPrefs(shortPath(CFG_FILE), shortPath(CACHE_FILE)));
   if (process.env.WT_SESSION) { // dentro de Windows Terminal: Ctrl+V solo pega texto y no deja pegar imágenes
     const f = wtSettingsFile(); let st = null;
@@ -2208,6 +2550,8 @@ const MARK_A = '# >>> hopdeck >>>';
 const MARK_B = '# <<< hopdeck <<<';
 const SNIP = {
   posix: `${MARK_A}
+unalias claude 2>/dev/null || :
+[ -x "$HOME/.claude/local/claude" ] && case ":$PATH:" in *":$HOME/.claude/local:"*) ;; *) PATH="$PATH:$HOME/.claude/local" ;; esac
 claude() {
   if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ] && [ -z "$HOPDECK_SKIP" ] && command -v hopdeck >/dev/null 2>&1; then
     hopdeck
@@ -2229,8 +2573,12 @@ ${MARK_B}
 `,
   pwsh: `${MARK_A}
 function claude {
-  if ($args.Count -eq 0 -and -not $env:HOPDECK_SKIP -and (Get-Command hopdeck -ErrorAction SilentlyContinue)) { hopdeck }
-  else { & (Get-Command claude -CommandType Application | Select-Object -First 1).Source @args }
+  if ($args.Count -eq 0 -and -not $env:HOPDECK_SKIP -and -not $MyInvocation.ExpectingInput -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected -and (Get-Command hopdeck -ErrorAction SilentlyContinue)) { hopdeck }
+  else {
+    $cli = (Get-Command claude -CommandType Application | Select-Object -First 1).Source
+    if ($MyInvocation.ExpectingInput) { $input | & $cli @args }
+    else { & $cli @args }
+  }
 }
 ${MARK_B}
 `,
@@ -2245,31 +2593,42 @@ for (const kind of Object.keys(SNIP)) {
   SNIP[kind] = `${MARK_A}\n${claude}\n${codex}\n${MARK_B}\n`;
 }
 
-function stripBlock(txt) {
-  const a = txt.indexOf(MARK_A), b = txt.indexOf(MARK_B);
-  if (a < 0 || b < 0) return txt;
-  return (txt.slice(0, a) + txt.slice(b + MARK_B.length)).replace(/\n{3,}/g, '\n\n').replace(/^\n+/, '');
+function stripBlock(txt, onUnclosed) {
+  let from = 0, out = '';
+  for (let a = txt.indexOf(MARK_A); a >= 0; a = txt.indexOf(MARK_A, from)) {
+    const body = a + MARK_A.length, b = txt.indexOf(MARK_B, body), next = txt.indexOf(MARK_A, body);
+    if (b < 0 || (next >= 0 && next < b)) { onUnclosed?.(); return txt; }
+    const start = txt.slice(from, a);
+    out += /^ added newline\r?\n/.test(txt.slice(body)) ? start.replace(/\r?\n$/, '') : start;
+    from = b + MARK_B.length;
+    if (txt.startsWith('\r\n', from)) from += 2;
+    else if (txt[from] === '\n') from++;
+  }
+  return out + txt.slice(from);
 }
 
-function targets() {
+function targets({ platform = process.platform, env = process.env, home: h = os.homedir(), exists = fs.existsSync } = {}) {
   // HOPDECK_PROFILES (rutas separadas como las del PATH): perfiles a usar en lugar de los detectados. Pensado para las pruebas.
-  if (process.env.HOPDECK_PROFILES) return process.env.HOPDECK_PROFILES.split(path.delimiter).filter(Boolean).map((file) => ({ file, kind: /\.ps1$/i.test(file) ? 'pwsh' : /\.fish$/i.test(file) ? 'fish' : 'posix' }));
-  const list = []; const h = os.homedir();
+  if (env.HOPDECK_PROFILES) return env.HOPDECK_PROFILES.split(platform === 'win32' ? ';' : ':').filter(Boolean).map((file) => ({ file, kind: /\.ps1$/i.test(file) ? 'pwsh' : /\.fish$/i.test(file) ? 'fish' : 'posix' }));
+  const list = [];
   const add = (file, kind) => { if (!list.some((t) => t.file === file)) list.push({ file, kind }); };
-  const sh = process.env.SHELL || '';
-  if (WIN) {
+  const sh = env.SHELL || '';
+  if (platform === 'win32') {
     for (const exe of ['pwsh', 'powershell']) {
       try {
-        const out = cp.execSync(`${exe} -NoProfile -Command "$PROFILE.CurrentUserCurrentHost"`, { stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 }).toString().trim();
+        const out = cp.execFileSync(exe + '.exe', ['-NoProfile', '-Command', '[Console]::OutputEncoding=[Text.Encoding]::UTF8; $PROFILE.CurrentUserCurrentHost'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 }).trim();
         if (out) add(out, 'pwsh');
       } catch { /* no instalado */ }
     }
-    if (fs.existsSync(path.join(h, '.bashrc'))) add(path.join(h, '.bashrc'), 'posix'); // Git Bash
+    if (exists(path.join(h, '.bashrc'))) add(path.join(h, '.bashrc'), 'posix'); // Git Bash
   } else {
-    if (/zsh/.test(sh) || fs.existsSync(path.join(h, '.zshrc'))) add(path.join(h, '.zshrc'), 'posix');
-    if (/bash/.test(sh) || fs.existsSync(path.join(h, '.bashrc'))) add(path.join(h, '.bashrc'), 'posix');
-    if (/fish/.test(sh)) add(path.join(h, '.config', 'fish', 'conf.d', 'hopdeck.fish'), 'fish');
-    if (!list.length) add(path.join(h, '.bashrc'), 'posix');
+    const zshrc = path.join(env.ZDOTDIR || h, '.zshrc');
+    const bashrc = path.join(h, '.bashrc'), bashProfile = path.join(h, '.bash_profile');
+    const bash = platform === 'darwin' && (exists(bashProfile) || !exists(bashrc)) ? bashProfile : bashrc;
+    if (/zsh/.test(sh) || exists(zshrc)) add(zshrc, 'posix');
+    if (/bash/.test(sh) || exists(bash)) add(bash, 'posix');
+    if (/fish/.test(sh)) add(path.join(env.XDG_CONFIG_HOME || path.join(h, '.config'), 'fish', 'conf.d', 'hopdeck.fish'), 'fish');
+    if (!list.length) add(bash, 'posix');
   }
   return list;
 }
@@ -2291,15 +2650,26 @@ function install(remove, list = targets(), quiet = false) {
   const done = [], baks = [];
   for (const t of list) {
     try {
-      let txt = null; try { txt = fs.readFileSync(t.file, 'utf8'); } catch { /* nuevo */ }
-      if (remove && (txt === null || !txt.includes(MARK_A))) continue; // no hay nada que quitar: el archivo no se toca
-      const before = txt || '';
-      let out = stripBlock(before);
-      if (!remove) out = (out && !out.endsWith('\n') ? out + '\n' : out) + (out ? '\n' : '') + SNIP[t.kind];
+      let meta;
+      try { meta = readText(t.file); }
+      catch (e) {
+        if (e.code !== 'ENOENT') throw e;
+        meta = { text: '', eol: WIN && t.kind === 'pwsh' ? '\r\n' : '\n', bom: WIN && t.kind === 'pwsh' };
+      }
+      const before = meta.text;
+      if (remove && !before.includes(MARK_A)) continue;
+      let unclosed = false, out = stripBlock(before, () => { unclosed = true; });
+      if (unclosed) { log(`${C.warn}✗ ${T.shortcutUnclosed(t.file)}${R}`); continue; }
+      if (!remove) {
+        // Registra solo el salto añadido para poder quitarlo sin tocar los saltos del perfil.
+        const addEol = out && !out.endsWith('\n');
+        const snippet = addEol ? SNIP[t.kind].replace(MARK_A, MARK_A + ' added newline') : SNIP[t.kind];
+        out += (addEol ? meta.eol : '') + snippet.replace(/\n/g, meta.eol);
+      }
       if (out !== before) {
         const bak = backupProfile(t.file); if (bak) baks.push(bak);
         fs.mkdirSync(path.dirname(t.file), { recursive: true });
-        fs.writeFileSync(t.file, out);
+        writeText(t.file, out, meta);
       }
       done.push(t.file);
     } catch (e) { log(`${C.warn}✗ ${t.file}: ${e.message}${R}`); }
@@ -2347,15 +2717,17 @@ async function uninstallAll({ yes = false, list = targets() } = {}) {
 
 // ── Primer arranque: ofrecer que escribir `claude` abra Hopdeck ──
 const markAsked = () => { CFG.shortcutAsked = true; saveCfg(); };
-const hasShortcut = (list) => list.some((t) => { try { return fs.readFileSync(t.file, 'utf8').includes(MARK_A); } catch { return false; } });
+const hasShortcut = (list) => list.some((t) => { try { return readText(t.file).text.includes(MARK_A); } catch { return false; } });
 
 /** Espera una tecla; `accept(k)` devuelve el valor a entregar, o undefined para seguir esperando. Ctrl+C sale. */
 function readKey(accept) {
+  profile.first('firstRender');
   return new Promise((resolve) => {
+    const decoder = new StringDecoder('utf8');
     const wasRaw = process.stdin.isRaw;
     process.stdin.setRawMode(true); process.stdin.resume();
     const on = (buf) => {
-      const k = buf.toString('utf8');
+      const k = decoder.write(buf); if (!k) return;
       if (k === '\x03') { try { process.stdin.setRawMode(false); } catch { /* */ } process.stdout.write('\n'); process.exit(130); }
       const v = accept(k);
       if (v === undefined) return;
@@ -2503,21 +2875,23 @@ function main() {
     else console.log(frame(c, r).join('\n'));
   } else {
     extraArgs.push(...[cmd, ...rest].filter((a) => a && a !== '--sidebar'));
-    run().catch((e) => { codexHistory.close(); try { leave(); } catch { /* */ } console.error(e.message); process.exit(1); });
+    run().catch((e) => quit(1, e));
   }
 }
 
 if (require.main === module) {
-  process.on('exit', () => codexHistory.close());
-  try { main(); } catch (err) { console.error(err.message); process.exitCode = 1; }
+  if (profile.enabled) profile.start(() => ({ IMG: IMG.size, PREV: PREV.size, GITC: GITC.size, BRANCH: BRANCH.size, STATS: STATS.size }));
+  process.on('exit', () => { if (!shuttingDown) { if (active || idleCursor || process.stdin.isRaw) restoreTerminal(true); safely(closeCodexHistory); safely(closeClaudeHistory); safely(cacheSave); } });
+  try { main(); } catch (err) { if (idleCursor) quit(1, err); else { console.error(err.message); process.exitCode = 1; } }
 }
 else {
   // al hacer require() (pruebas automáticas) no se ejecuta nada: solo se exponen las piezas puras
   module.exports = {
-    cw, strW, fit, clean, hl, gitRows, gitInfo, toggleGit, imageExt, exportImages, safeId, findClaude, install, backupProfile, ago, tidy, fuzzy, wrapText, parseKeys, KEYMAP, isType, T, S, CFG, E,
+    cw, strW, fit, clean, hl, gitRows, gitInfo, toggleGit, imageExt, exportImages, safeId, findClaude, install, backupProfile, loadCfg, createShutdown, ago, tidy, fuzzy, wrapText, parseKeys, KEYMAP, isType, T, S, CFG, E,
     readSession, buildProject, scan, scanAsync, finishScan, sortProjects, projectDirs,
-    view, flatList, stripBlock, offerShortcut, uninstallAll, commandName, suggestCommand, parseTermReplies, sixelOn, SNIP, MARK_A, MARK_B, toggleProject, cacheLoad, selNorm,
+    view, flatList, computeView, computeFlatList, qsItems, replaceProjects, invalidateView, embedLive, toggleArchive, archived, spinTick, scheduleRender, termRow, stripBlock, targets, offerShortcut, uninstallAll, commandName, suggestCommand, parseTermReplies, sixelOn, SNIP, MARK_A, MARK_B, toggleProject, cacheLoad, selNorm,
     decodePNG, decodeImage, scaleBox, fitSize, halfBlocks, collectImages, extractImages,
-    onMouse, dragPanel, panelLimits, embedLayout, sessTag, editBuf, normalizeKeys, stripJsonc, wtCtrlV, fbNames, fbOpen, fbRows, sidebarMouse, toggleTheme, gitBranch, imageMarkerAt, codexMarkerOffset, shownSession, linkChats, findImageByNumber: images.findImageByNumber,
+    pruneGallery, IMG, PREV, GITC, BRANCH, STATS,
+    onMouse, dragPanel, panelLimits, embedLayout, sessTag, editBuf, normalizeKeys, stripJsonc, wtCtrlV, openExternal, listDrives, fbNames, fbOpen, fbRows, sidebarMouse, toggleTheme, gitBranch, imageMarkerAt, codexMarkerOffset, shownSession, linkChats, findImageByNumber: images.findImageByNumber,
   };
 }

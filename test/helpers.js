@@ -3,6 +3,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const cleanHopdeckEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^HOPDECK_/i.test(key)));
+
 /** Quita secuencias ANSI para comparar texto plano. */
 const strip = (s) => s.replace(/\x1b\[[0-9;?<]*[A-Za-z~]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
 
@@ -88,12 +90,12 @@ function launchHub({ root, fx, env: extra = {}, home = null, cwd = null, cols = 
   // En Windows la variable se llama "Path": si se añadiera otra "PATH" ganaría la original y no se vería el claude falso.
   const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') || 'PATH';
   const env = {
-    ...process.env, [pathKey]: bin + path.delimiter + process.env[pathKey],
+    ...cleanHopdeckEnv(), [pathKey]: bin + path.delimiter + process.env[pathKey],
     CLAUDE_CONFIG_DIR: fx.cfg, HOPDECK_CONFIG: path.join(root, 'cfg.json'), HOPDECK_CACHE: path.join(root, 'cache.json'),
     WT_SESSION: '', HOPDECK_NOPROMPT: '1', HOPDECK_LANG: 'es', HOPDECK_EMBED: '1', HOPDECK_THEME: 'dark', COLORTERM: 'truecolor', ...extra,
   };
   if (home) { env.HOME = home; env.USERPROFILE = home; }
-  delete env.HOPDECK_INSIDE; delete env.TMUX; delete env.NO_COLOR;
+  delete env.TMUX; delete env.NO_COLOR;
   const term = new Terminal({ cols, rows, allowProposedApi: true });
   const p = pty.spawn(process.execPath, [path.join(__dirname, '..', 'bin', 'hopdeck.js'), ...args], { name: 'xterm-256color', cols, rows, cwd: cwd || root, env });
   let dead = false;
@@ -126,4 +128,4 @@ function launchHub({ root, fx, env: extra = {}, home = null, cwd = null, cols = 
   return h;
 }
 
-module.exports = { strip, tmp, makeFixture, makePNG, launchHub };
+module.exports = { cleanHopdeckEnv, strip, tmp, makeFixture, makePNG, launchHub };

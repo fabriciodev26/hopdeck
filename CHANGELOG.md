@@ -2,6 +2,28 @@
 
 ## Sin publicar
 
+### Arreglado
+- En Windows, los lanzadores `.cmd` y `.bat` de Claude y Codex manejan rutas con espacios. Al cerrar un chat integrado, también se detienen sus procesos hijos.
+- Los atajos de PowerShell conservan la codificación del perfil y solo abren Hopdeck en una consola interactiva. En macOS y Linux, la instalación de atajos respeta las rutas de configuración del shell.
+- WSL usa el portapapeles de Windows. En macOS se conserva el texto Unicode al copiar y en Linux se buscan las herramientas de Wayland y X11 disponibles.
+- Los atajos y el pegado funcionan aunque la terminal envíe la entrada en varios fragmentos. También se evitan proyectos duplicados que apuntan a una misma carpeta.
+- Hopdeck restaura la terminal al salir o al recibir una señal. Las preferencias y la caché se guardan de forma atómica, y se hace una copia de las preferencias dañadas antes de reemplazarlas.
+
+### Mejorado
+- El modo tmux requiere tmux 3.1 o superior, separa las sesiones por proveedor y configuración, y evita abrir tmux dentro de otra sesión.
+- Los colores se adaptan a terminales de 256 colores. `hopdeck doctor` indica el modo de terminal que se usará y avisa de problemas con los permisos de ejecución.
+- Hopdeck informa de los fallos al copiar texto o al abrir enlaces e imágenes.
+
+### Rendimiento
+- La lista de Claude aparece desde la caché mientras se comprueba el historial en segundo plano. Las recargas revisan los cambios sin perder la selección, incluso con el historial en una unidad de Windows montada en WSL.
+- La navegación, la búsqueda y el salto entre conversaciones reutilizan resultados. Los chats integrados repintan menos filas mientras llega texto.
+- La galería decodifica imágenes en segundo plano. La galería y las vistas previas limitan el uso de memoria.
+- Si la terminal informa de un cambio de foco, Hopdeck pausa las recargas del historial y de Git al dejar la ventana y reduce el sondeo de los chats inactivos.
+
+### Pruebas y CI
+- `npm run bench` mide el rendimiento con historiales de ejemplo. CI publica los resultados de Linux, Windows y macOS al enviar cambios a ramas `codex/**` o al ejecutar el workflow manualmente fuera de `main`.
+- CI instala tmux en Linux y macOS para probar el modo tmux y comprueba que el paquete incluya todos los módulos de `lib/`.
+
 ## 1.6.0
 
 ### Nuevo

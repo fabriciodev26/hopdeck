@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { strip, tmp, makeFixture, makePNG } = require('./helpers');
+const { strip, tmp, makeFixture, makePNG, cleanHopdeckEnv } = require('./helpers');
 
 // El entorno debe quedar fijado ANTES de cargar el módulo.
 const root = tmp('hopdeck-unit-');
@@ -26,11 +26,13 @@ const fx = makeFixture(root, [
   ] },
   { name: 'gamma', sessions: Array.from({ length: 12 }, (_, i) => ({ id: 'g' + i, first: 'msg ' + i, ai: 'Caso ' + i, ageH: 10 + i })) },
 ]);
+for (const key of Object.keys(process.env)) if (/^HOPDECK_/i.test(key)) delete process.env[key];
 process.env.CLAUDE_CONFIG_DIR = fx.cfg;
 process.env.HOPDECK_CONFIG = path.join(root, 'cfg.json');
 process.env.HOPDECK_CACHE = path.join(root, 'cache.json');
 process.env.HOPDECK_LANG = 'es';
 process.env.NO_COLOR = '1';
+fs.writeFileSync(process.env.HOPDECK_CONFIG, JSON.stringify({ archived: ['archived-on-disk'] }));
 const hd = require('../bin/hopdeck.js');
 const real = () => hd.scan().filter((p) => p.key !== '__cwd');
 
@@ -155,12 +157,16 @@ test('fijar / ocultar / archivar', () => {
   hd.S.showHidden = true;
   assert.ok(hd.view().some((v) => v.p.key === 'beta'));
   hd.toggleProject(beta, 'hidden');
-  hd.CFG.archived.push('g0');
+  assert.deepEqual([...hd.archived], hd.CFG.archived);
+  assert.ok(hd.archived.has('archived-on-disk'));
+  assert.equal(hd.toggleArchive('g0'), true);
+  assert.deepEqual([...hd.archived], hd.CFG.archived);
   hd.S.showHidden = false;
   assert.ok(!hd.view().find((v) => v.p.key === 'gamma').ss.some((s) => s.id === 'g0'));
   hd.S.showHidden = true;
   assert.ok(hd.view().find((v) => v.p.key === 'gamma').ss.some((s) => s.id === 'g0'));
-  hd.CFG.archived.length = 0; hd.S.showHidden = false;
+  assert.equal(hd.toggleArchive('g0'), false); hd.S.showHidden = false;
+  assert.deepEqual([...hd.archived], hd.CFG.archived);
 });
 
 test('búsqueda y lista plana (límite de 8 sesiones + "mostrar más")', () => {
@@ -180,6 +186,111 @@ test('búsqueda y lista plana (límite de 8 sesiones + "mostrar más")', () => {
   assert.equal(hd.flatList().filter((e) => e.t === 's' && e.p.key === 'gamma').length, 12);
   assert.ok(!hd.flatList().some((e) => e.t === 'm'));
   hd.S.more.clear();
+});
+
+test('las listas memorizadas siguen las mutaciones de la vista', () => {
+  const { S, E } = hd, prior = { ...S };
+  const project = { key: 'memo', name: 'Memo', cwd: root, sessions: Array.from({ length: 10 }, (_, n) =>
+    ({ id: 'memo' + n, mtime: n, title: 'entry ' + n, first: 'hello' })) };
+  const check = () => {
+    const fresh = hd.computeView();
+    assert.deepEqual(hd.view(), fresh);
+    assert.deepEqual(hd.flatList(true), hd.computeFlatList(fresh, true));
+    assert.strictEqual(hd.view(), hd.view());
+    assert.strictEqual(hd.flatList(true), hd.flatList(true));
+  };
+  try {
+    hd.replaceProjects([project]); S.more = new Set(); S.open = project.key; check();
+    S.more.add(project.key); check();
+    S.open = null; check(); S.open = project.key; check();
+    S.query = 'entry 1'; check();
+    S.query = 'elsewhere'; S.deepHits = new Set(); check();
+    S.deepHits.add('memo1'); hd.invalidateView(); check();
+    S.query = ''; S.deepHits = null; check();
+    hd.toggleArchive('memo1'); check();
+    S.showHidden = true; check(); S.showHidden = false; check();
+    hd.toggleArchive('memo1'); check();
+    hd.toggleProject(project, 'hidden'); check();
+    hd.toggleProject(project, 'hidden'); check();
+    hd.toggleProject(project, 'pinned'); check();
+    hd.toggleProject(project, 'pinned'); check();
+    const live = { cwd: root, sid: null };
+    E.sessions.set('memo-live', live); hd.embedLive(); check();
+    assert.ok(hd.flatList(true).some((row) => row.key === 'memo-live'));
+    live.sid = 'memo1'; hd.embedLive(); check();
+    assert.ok(!hd.flatList(true).some((row) => row.key === 'memo-live'));
+    E.sessions.delete('memo-live'); hd.embedLive(); check();
+    hd.replaceProjects([{ ...project, sessions: project.sessions.slice(2) }]); check();
+  } finally {
+    E.sessions.delete('memo-live');
+    Object.assign(S, prior); hd.invalidateView();
+  }
+});
+
+test('Ctrl+P conserva orden y límite, y reutiliza texto solo para sesiones sin cambios', () => {
+  const { S } = hd, prior = { ...S };
+  const project = { key: 'memo', name: 'Mémo', sessions: Array.from({ length: 210 }, (_, i) =>
+    ({ id: 'memo' + i, mtime: i, title: 'Entry ' + i, first: 'hello' })) };
+  const uncached = (q) => S.projects.flatMap((p) => p.sessions.filter((s) => !hd.CFG.archived.includes(s.id))
+    .map((s) => ({ p, s, sc: q ? hd.fuzzy(q, p.name + ' ' + s.title + ' ' + s.first) : 0 })))
+    .filter(({ sc }) => sc >= 0).sort((a, b) => b.sc - a.sc || b.s.mtime - a.s.mtime).slice(0, 200)
+    .map(({ p, s }) => ({ p, s }));
+  const check = (q) => { S.qs.q = q; assert.deepEqual(hd.qsItems(), uncached(q)); return hd.qsItems(); };
+  try {
+    hd.replaceProjects([project]); S.qs = { q: '' }; S.showHidden = false;
+    const first = check('');
+    for (const query of ['hello', 'memo ntr', '2 entry', 'absent']) check(query);
+    assert.strictEqual(check(''), first);
+    hd.toggleArchive('memo209');
+    assert.notStrictEqual(check(''), first);
+    assert.ok(!hd.qsItems().some(({ s }) => s.id === 'memo209'));
+    hd.toggleArchive('memo209');
+    const next = { ...project, sessions: project.sessions.map(({ _f, ...s }) => s) };
+    next.sessions[1].mtime++; next.sessions[1].title = 'New title';
+    next.sessions[2].title = 'Changed with the same mtime';
+    hd.replaceProjects([next]);
+    assert.equal(next.sessions[0]._f, project.sessions[0]._f);
+    assert.equal(next.sessions[1]._f, undefined);
+    assert.equal(next.sessions[2]._f, undefined);
+    S.query = 'new title'; assert.deepEqual(hd.view()[0].ss, [next.sessions[1]]);
+    assert.match(next.sessions[1]._f, /new title/);
+    check('changed'); assert.match(next.sessions[2]._f, /changed/);
+    assert.strictEqual(check('')[0].p, next);
+  } finally { Object.assign(S, prior); hd.invalidateView(); }
+});
+
+test('el spinner visible comparte la espera de dibujo de 16 ms', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prior = hd.S.loading;
+  try {
+    hd.S.loading = true;
+    hd.spinTick(true, false); assert.equal(hd.E.pend, null);
+    hd.spinTick(true, true);
+    const pending = hd.E.pend;
+    assert.ok(pending);
+    hd.scheduleRender(); hd.spinTick(true, true);
+    t.mock.timers.tick(15); assert.strictEqual(hd.E.pend, pending);
+    t.mock.timers.tick(1); assert.equal(hd.E.pend, null);
+    hd.spinTick(true, false); assert.equal(hd.E.pend, null);
+  } finally { hd.S.loading = prior; }
+});
+
+test('la caché de filas de terminal respeta estilos, combinantes, selección y scroll', async () => {
+  const { Terminal } = require('@xterm/headless');
+  const term = new Terminal({ cols: 16, rows: 4, allowProposedApi: true });
+  const write = (data) => new Promise((resolve) => term.write(data, resolve));
+  const check = () => {
+    for (let y = 0; y < term.rows; y++) assert.equal(hd.termRow(term, y, term.cols, null), hd.termRow(term, y, term.cols, [-2, -1]));
+  };
+  try {
+    await write('hello'); check(); check();
+    await write('\r\x1b[31mhello'); check();
+    assert.notEqual(hd.termRow(term, 0, 16, null), hd.termRow(term, 0, 16, [0, 3]));
+    await write('\r\x1b[0mé wide界'); check(); check();
+    await write('\r\n2\r\n3\r\n4\r\n5'); check();
+    term.scrollLines(-1); check();
+    term.resize(12, 5); check();
+  } finally { term.dispose(); }
 });
 
 test('teclado: parseKeys', () => {
@@ -384,7 +495,8 @@ test('finishScan: carpetas recientes y chats vivos sin historial aparecen en la 
   hd.E.sessions.set('new-1', { cwd: viva, sid: null, t0: Date.now(), title: 'Nueva' });
   try {
     const names = hd.finishScan([]).map((p) => p.cwd);
-    assert.ok(names.includes(carpeta), 'carpeta reciente sin historial');
+    // Las carpetas recientes se muestran con su ruta real (en el CI de Windows, %TEMP% usa un nombre corto como RUNNER~1).
+    assert.ok(names.includes(fs.realpathSync.native(carpeta)), 'carpeta reciente sin historial');
     assert.ok(names.includes(viva), 'carpeta con un chat vivo');
     assert.ok(!names.includes(path.join(d, 'borrada')), 'una carpeta que ya no existe no se lista');
   } finally { hd.E.sessions.clear(); hd.CFG.recent = []; }
@@ -774,14 +886,14 @@ test('URL clicks: wide characters, wrapped URLs, punctuation and allowed protoco
   assert.equal(webUrl('file:///tmp/example'), null);
   assert.equal(webUrl('https://example.com/\ncommand'), null);
   assert.equal(webUrl('https://'), null);
-  const calls = [], spawn = (...args) => { calls.push(args); return { on() {}, unref() {} }; };
-  for (const [platform, env, command] of [['win32', {}, 'explorer.exe'], ['darwin', {}, 'open'], ['linux', {}, 'xdg-open'], ['linux', { WSL_DISTRO_NAME: 'test' }, 'explorer.exe']]) {
-    assert.equal(openUrl(url, { platform, env, spawn }), true);
+  const calls = [], spawn = (...args) => { calls.push(args); return openerChild('spawn'); };
+  for (const [platform, env, command, release] of [['win32', {}, 'explorer.exe'], ['darwin', {}, 'open'], ['linux', {}, 'xdg-open'], ['linux', { WSL_DISTRO_NAME: 'test' }, 'explorer.exe'], ['linux', {}, 'explorer.exe', '6.6-microsoft']]) {
+    assert.equal(await openUrl(url, { platform, env, spawn, readFile: () => release || '6.6-generic' }), true);
     const [actual, args, options] = calls.at(-1);
     assert.equal(actual, command); assert.deepEqual(args, [url]); assert.equal(options.shell, false);
   }
   assert.equal(openUrl('file:///tmp/example', { spawn }), false);
-  assert.equal(calls.length, 4, 'rejected schemes never launch a process');
+  assert.equal(calls.length, 5, 'rejected schemes never launch a process');
   term.dispose();
 });
 
@@ -858,7 +970,7 @@ const cli = () => {
   const cp = require('child_process'); const d = tmp('hopdeck-cli-');
   const perfil = path.join(d, 'perfil.sh'), cfg = path.join(d, 'cfg.json'), cache = path.join(d, 'cache.json');
   fs.writeFileSync(perfil, 'export A=1\n'); fs.writeFileSync(cfg, '{"pinned":["/x"]}'); fs.writeFileSync(cache, '{"v":2,"files":{}}');
-  const env = { ...process.env, HOPDECK_CONFIG: cfg, HOPDECK_CACHE: cache, HOPDECK_PROFILES: perfil, HOPDECK_LANG: 'es', HOPDECK_NOPROMPT: '1', HOPDECK_NO_NPM: '1', NO_COLOR: '1' };
+  const env = { ...cleanHopdeckEnv(), HOPDECK_CONFIG: cfg, HOPDECK_CACHE: cache, HOPDECK_PROFILES: perfil, HOPDECK_LANG: 'es', HOPDECK_NOPROMPT: '1', HOPDECK_NO_NPM: '1', NO_COLOR: '1' };
   const run = (...args) => cp.spawnSync(process.execPath, [path.join(__dirname, '..', 'bin', 'hopdeck.js'), ...args], { env, encoding: 'utf8', timeout: 30000 });
   return { d, perfil, cfg, cache, env, run, conBloque: () => fs.readFileSync(perfil, 'utf8').includes(hd.MARK_A) };
 };
@@ -1143,4 +1255,699 @@ test('deepsearch: varios archivos en paralelo, aciertos en directo y cancelació
   await deep.deepSearch([], 'x', () => assert.fail('sin archivos no hay aciertos')).done;
   const late = [], j3 = deep.deepSearch(files, 'palabra-secreta', (f) => late.push(f)); j3.cancel(); await j3.done;
   assert.ok(late.length <= 3, 'tras cancelar no llegan más aciertos');
+});
+
+test('cmdLine protects cmd metacharacters and preserves CRT argument boundaries', () => {
+  const { cmdLine } = require('../lib/winshell');
+  const args = ['hello world', 'a\\"b', 'trail\\', '&^%!', ''];
+  assert.equal(cmdLine(String.raw`C:\Program Files (x86)\@R&D %PATH% ^!\claude.cmd`, args),
+    String.raw`C:\Program^ Files^ ^(x86^)\@R^&D^ ^%PATH^%^ ^^^!\claude.cmd ^^^"hello^^^ world^^^" ^^^"a\\\^^^"b^^^" ^^^"trail\\^^^" ^^^"^^^&^^^^^^^%^^^!^^^" ^^^"^^^"`);
+  assert.equal(cmdLine(String.raw`C:\Program Files (x86)\@R&D\claude.bat`, args),
+    String.raw`"C:\Program Files (x86)\@R&D\claude.bat" ^"hello^ world^" ^"a\\\^"b^" ^"trail\\^" ^"^&^^^%^!^" ^"^"`);
+});
+
+test('profile text round-trips with BOMs, non-ASCII characters and original line endings', (t) => {
+  const { readText, writeText } = require('../lib/textfile');
+  const d = tmp('hopdeck-text-'); t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  const file = path.join(d, 'profile.ps1');
+  for (const [encoding, bomHex, eol] of [['utf16le', 'fffe', '\r\n'], ['utf16be', 'feff', '\r\n'], ['utf8', 'efbbbf', '\r\n'], ['utf8', '', '\n']]) {
+    const text = 'José 🐸' + eol + '# Málaga' + eol;
+    const body = encoding === 'utf16be' ? Buffer.from(text, 'utf16le').swap16() : Buffer.from(text, encoding);
+    const original = Buffer.concat([Buffer.from(bomHex, 'hex'), body]);
+    fs.writeFileSync(file, original);
+    const meta = readText(file);
+    assert.deepEqual(meta, { text, encoding, bom: !!bomHex, eol });
+    writeText(file, text, meta);
+    assert.deepEqual(fs.readFileSync(file), original);
+  }
+});
+
+test('UTF-16LE CRLF shortcut install and uninstall restore the original bytes', (t) => {
+  const { readText } = require('../lib/textfile');
+  const d = tmp('hopdeck-profile-'); t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  for (const [i, ending] of ['', '\r\n', '\r\n\r\n'].entries()) {
+    const file = path.join(d, i + '.ps1'), list = [{ file, kind: 'pwsh' }];
+    const original = Buffer.from('\uFEFF# José\r\n# Málaga' + ending, 'utf16le');
+    fs.writeFileSync(file, original);
+    hd.install(false, list, true);
+    const { text, encoding, bom } = readText(file);
+    assert.ok(text.includes(hd.MARK_A));
+    assert.doesNotMatch(text, /(?<!\r)\n/);
+    assert.equal(encoding, 'utf16le');
+    assert.equal(bom, true);
+    hd.install(false, list, true);
+    assert.equal(readText(file).text, text);
+    hd.install(true, list, true);
+    assert.deepEqual(fs.readFileSync(file), original);
+  }
+  const snippet = hd.SNIP.pwsh.replace(/\n/g, '\r\n');
+  assert.equal(hd.stripBlock('# before\r\n' + snippet + '# after\r\n'), '# before\r\n# after\r\n');
+});
+
+test('Windows Terminal prefers stable, Preview, other packages and unpackaged in order', (t) => {
+  const { wtSettingsFile, wtCtrlV } = require('../lib/windows-terminal');
+  const d = tmp('hopdeck-wt-'); t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  const files = ['Microsoft.WindowsTerminal_8wekyb3d8bbwe', 'Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe', 'Microsoft.WindowsTerminalCanary_example']
+    .map((name) => path.join(d, 'Packages', name, 'LocalState', 'settings.json'));
+  files.push(path.join(d, 'Microsoft', 'Windows Terminal', 'settings.json'));
+  for (const file of [...files].reverse()) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '\uFEFF{"actions":[{"keys":"ctrl+v","command":"copy"}]}');
+  }
+  const opts = { env: { LOCALAPPDATA: d }, platform: 'win32' };
+  for (const file of files) {
+    assert.equal(wtSettingsFile(opts), file);
+    assert.equal(wtCtrlV(fs.readFileSync(file, 'utf8')), 'custom');
+    fs.unlinkSync(file);
+  }
+  assert.equal(wtSettingsFile(opts), null);
+});
+
+test('findExecutable skips non-executable POSIX files and prioritizes native WSL paths', () => {
+  const { findExecutable } = require('../lib/executable');
+  const access = (file, mode) => {
+    assert.equal(mode, fs.constants.X_OK);
+    if (file.startsWith('/disabled/')) throw new Error('permission denied');
+  };
+  const opts = { platform: 'linux', env: { PATH: '/mnt/c/bin:/disabled:/usr/bin', WSL_DISTRO_NAME: 'Ubuntu' },
+    stat: () => ({ isFile: () => true }), access };
+  assert.equal(findExecutable('claude', opts), '/usr/bin/claude');
+  opts.env.PATH = '/mnt/c/bin:/disabled';
+  assert.equal(findExecutable('claude', opts), '/mnt/c/bin/claude');
+  opts.env.PATH = '/disabled';
+  assert.equal(findExecutable('claude', opts), null);
+});
+
+test('findExecutable checks all Windows PATH directories for PATHEXT matches before extensionless fallback', () => {
+  const { findExecutable } = require('../lib/executable');
+  const files = new Set([String.raw`C:\first\codex`, String.raw`C:\second\codex.cmd`]);
+  const opts = { platform: 'win32', env: { Path: String.raw`C:\first;C:\second`, Pathext: '.EXE;.CMD' },
+    stat: (file) => ({ isFile: () => files.has(file) }) };
+  assert.equal(findExecutable('codex', opts), String.raw`C:\second\codex.cmd`);
+  files.delete(String.raw`C:\second\codex.cmd`);
+  assert.equal(findExecutable('codex', opts), String.raw`C:\first\codex`);
+});
+
+test('isWSL detects the distro variable and Microsoft kernel release', () => {
+  const { isWSL } = require('../lib/wsl');
+  const opts = { platform: 'linux', env: {}, readFile: (file, encoding) => {
+    assert.equal(file, '/proc/sys/kernel/osrelease'); assert.equal(encoding, 'utf8');
+    return '6.6.87.2-microsoft-standard-WSL2\n';
+  } };
+  assert.equal(isWSL(opts), true);
+  assert.equal(isWSL({ ...opts, readFile: () => '6.8.0-generic' }), false);
+  assert.equal(isWSL({ ...opts, env: { WSL_DISTRO_NAME: 'Debian' }, readFile: () => '' }), true);
+  assert.equal(isWSL({ ...opts, readFile: () => { throw new Error('no procfs'); } }), false);
+  assert.equal(isWSL({ ...opts, platform: 'win32' }), false);
+});
+
+test('copyText sends BOM-prefixed UTF-16LE to clip.exe on WSL', () => {
+  const { copyText } = require('../lib/clipboard');
+  const calls = [], writes = [];
+  const spawn = (...args) => { calls.push(args); return { on() {}, stdin: { on() {}, end: (data) => writes.push(data) } }; };
+  copyText('José 🐸', { platform: 'linux', env: { WSL_DISTRO_NAME: 'Debian' }, spawn, stdout: { write() {} } });
+  assert.deepEqual(calls, [['clip.exe', [], { stdio: ['pipe', 'ignore', 'ignore'] }]]);
+  assert.deepEqual(writes, [Buffer.from('\uFEFFJosé 🐸', 'utf16le')]);
+});
+
+test('Windows drive checks start together and ignore a response after its timeout', async () => {
+  const pending = new Map(), found = [];
+  hd.listDrives((root) => found.push(root), { timeout: 20, access: (root) => new Promise((resolve) => pending.set(root, resolve)) });
+  assert.equal(pending.size, 26);
+  pending.get('C:\\')();
+  await Promise.resolve();
+  assert.deepEqual(found, ['C:\\']);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  pending.get('Z:\\')();
+  await Promise.resolve();
+  assert.deepEqual(found, ['C:\\']);
+});
+
+test('Opening an exported Windows file passes shell metacharacters directly to Explorer', async () => {
+  const target = String.raw`C:\Users\R&D\Temp\100% ^ caret\image.png`, calls = [];
+  const spawn = (...args) => { calls.push(args); return openerChild('spawn'); };
+  assert.equal(await hd.openExternal(target, { platform: 'win32', env: {}, spawn }), true);
+  assert.deepEqual(calls, [['explorer.exe', [target], { stdio: 'ignore', detached: true, windowsHide: true, shell: false }]]);
+});
+
+test('input: split terminal sequences and UTF-8 at every byte boundary', () => {
+  const { createInput } = require('../lib/input');
+  for (const token of [
+    '\x1bOP', '\x1b[15~', '\x1b[[A', '\x1b[<65;12;40M', '\x1b[<0;12;40m', '\x1b[I', '\x1b[O',
+    '\x1b[200~é🙂\r\n第二行\x1b[A\x1bOP\x1b[201~', '\x1b[99;9u', '\x1b]52;c;YQ==\x07',
+    '\x1b]10;rgb:ff/00/11\x1b\\', '\x1bP1$r0m\x1b\\', '\x1b[?1;4c', '\x1b[6;20;10t', 'é', '🙂', '漢',
+  ]) {
+    const bytes = Buffer.from(token);
+    for (let i = 1; i < bytes.length; i++) {
+      const input = createInput();
+      assert.deepEqual(input.feed(bytes.subarray(0, i)), [], JSON.stringify([token, i]));
+      assert.deepEqual(input.feed(bytes.subarray(i)), [token], JSON.stringify([token, i]));
+    }
+  }
+  const input = createInput();
+  assert.deepEqual(input.feed(Buffer.from('é\x1bOP\x1bx\x1b[15~漢')), ['é', '\x1bOP', '\x1bx', '\x1b[15~', '漢']);
+});
+
+test('input: escape timeout flushes the pending token and unrefs the timer', () => {
+  const { createInput } = require('../lib/input');
+  let fire, unrefs = 0, cancels = 0;
+  const flushed = [];
+  const input = createInput({
+    onFlush: (tokens) => flushed.push(...tokens),
+    setTimer(fn, delay) { assert.equal(delay, 25); fire = fn; return { unref() { unrefs++; } }; },
+    clearTimer() { cancels++; },
+  });
+  assert.deepEqual(input.feed(Buffer.from('\x1b')), []);
+  fire();
+  assert.deepEqual(flushed, ['\x1b']);
+  assert.deepEqual(input.feed(Buffer.from('\x1b[')), []);
+  assert.deepEqual(input.feed(Buffer.from('O')), ['\x1b[O']);
+  assert.deepEqual(input.feed(Buffer.from('\x1bO')), []);
+  fire();
+  assert.deepEqual(flushed, ['\x1b', '\x1bO']);
+  assert.equal(unrefs, 3);
+  assert.equal(cancels, 1);
+});
+
+test('clipboard: missing tools fall through Wayland and X11 chains, with honest OSC 52 status', async () => {
+  const { EventEmitter } = require('node:events');
+  const { copyText } = require('../lib/clipboard');
+  for (const wayland of [true, false]) {
+    for (const end of ['xsel', 'osc', 'failed']) {
+      const calls = [], writes = [], osc = end === 'osc';
+      const spawn = (cmd, args) => {
+        calls.push([cmd, args]);
+        const c = new EventEmitter();
+        c.stdin = new EventEmitter(); c.stdin.end = () => queueMicrotask(() => {
+          if (cmd === end) c.emit('exit', 0);
+          else c.emit('error', Object.assign(new Error('missing'), { code: 'ENOENT' }));
+        });
+        return c;
+      };
+      assert.equal(await copyText('é', { platform: 'linux', env: { WAYLAND_DISPLAY: wayland ? 'wayland-0' : '', TERM: osc ? 'foot' : 'dumb' },
+        spawn, wsl: () => false, stdout: { isTTY: true, write: (s) => writes.push(s) } }), end === 'failed' ? 'missing' : 'ok');
+      assert.deepEqual(calls, [...(wayland ? [['wl-copy', []]] : []), ['xclip', ['-selection', 'clipboard']], ['xsel', ['--clipboard', '--input']]]);
+      assert.deepEqual(writes, ['\x1b]52;c;w6k=\x07']); // siempre se envía; solo cuenta como copiado si el terminal lo admite
+    }
+  }
+});
+
+test('tmux: escape literal hashes, parse versions, select mode and isolate sessions', () => {
+  const { escapeTmux, parseTmuxVersion, tmuxMode, tmuxSession } = require('../lib/tmux');
+  assert.equal(escapeTmux('title # #{name} #() ##'), 'title ## ##{name} ##() ####');
+  assert.deepEqual(parseTmuxVersion('tmux 3.3a\n'), { major: 3, minor: 3 });
+  assert.deepEqual(parseTmuxVersion('tmux next-3.4'), { major: 3, minor: 4 });
+  assert.deepEqual(parseTmuxVersion('tmux 2.6'), { major: 2, minor: 6 });
+  assert.equal(parseTmuxVersion('unknown'), null);
+  const mode = (env, version, deps = true) => tmuxMode({ env, tmuxVersion: parseTmuxVersion(version), deps });
+  const request = { HOPDECK_TMUX: '1' };
+  assert.equal(mode({}, 'tmux 3.3a'), 'embedded');
+  assert.equal(mode(request, 'tmux 3.3a'), 'tmux');
+  assert.equal(mode({ ...request, TMUX: '/tmp/tmux/socket' }, 'tmux 3.3a'), 'embedded');
+  assert.equal(mode({ ...request, HOPDECK_EMBED: '1' }, 'tmux 3.3a'), 'embedded');
+  assert.equal(mode(request, 'tmux 2.6'), 'embedded');
+  assert.equal(mode(request, 'tmux 3.0'), 'embedded');
+  assert.equal(mode(request, 'tmux 3.1'), 'tmux');
+  assert.equal(mode({ HOPDECK_TMUX: 'true' }, 'tmux 3.3a'), 'tmux');
+  assert.equal(mode({}, 'tmux 3.3a', false), 'tmux'); // sin node-pty, tmux es la alternativa
+  assert.equal(mode({}, 'tmux 2.6', false), 'full');
+  assert.equal(mode({ TMUX: '/tmp/tmux/socket' }, 'tmux 3.3a', false), 'full');
+  assert.equal(mode({ HOPDECK_NOEMBED: '1' }, 'tmux 3.3a'), 'tmux');
+  assert.equal(mode({ HOPDECK_NOEMBED: '1' }, 'unknown'), 'full');
+  const name = tmuxSession('claude', '/cfg');
+  assert.match(name, /^hopdeck-claude-[\da-f]{8}$/);
+  assert.notEqual(name, tmuxSession('codex', '/cfg'));
+  assert.notEqual(name, tmuxSession('claude', '/other'));
+});
+
+test('RGB downsampling picks the nearest xterm cube or gray ramp color', () => {
+  const { rgbTo256 } = require('../lib/style');
+  assert.equal(rgbTo256(0, 0, 0), 16);
+  assert.equal(rgbTo256(255, 255, 255), 231);
+  assert.equal(rgbTo256(255, 0, 0), 196);
+  assert.equal(rgbTo256(95, 135, 175), 67);
+  assert.equal(rgbTo256(119, 119, 119), 243);
+  assert.equal(rgbTo256(118, 120, 121), 243);
+});
+
+test('targets: macOS Bash login profile and shell configuration directories', () => {
+  const home = '/home/me';
+  const targets = (platform, env, files = []) => hd.targets({ platform, env, home, exists: (file) => files.includes(file) });
+  const bash = { SHELL: '/bin/bash' };
+  assert.deepEqual(targets('darwin', bash), [{ file: path.join(home, '.bash_profile'), kind: 'posix' }]);
+  assert.deepEqual(targets('darwin', bash, [path.join(home, '.bashrc'), path.join(home, '.bash_profile')]), targets('darwin', bash));
+  assert.deepEqual(targets('darwin', bash, [path.join(home, '.bashrc')]), [{ file: path.join(home, '.bashrc'), kind: 'posix' }]);
+  assert.deepEqual(targets('linux', bash), [{ file: path.join(home, '.bashrc'), kind: 'posix' }]);
+  assert.deepEqual(targets('darwin', { SHELL: '/bin/zsh', ZDOTDIR: '/custom/zsh' }), [{ file: path.join('/custom/zsh', '.zshrc'), kind: 'posix' }]);
+  assert.deepEqual(targets('linux', { SHELL: '/bin/fish', XDG_CONFIG_HOME: '/custom/config' }), [{ file: path.join('/custom/config', 'fish/conf.d/hopdeck.fish'), kind: 'fish' }]);
+});
+
+test('samePath: resolve dot components and apply platform case rules', () => {
+  const { samePath } = require('../lib/text');
+  assert.equal(samePath('/tmp/one/../project/', '/tmp/project', 'linux'), true);
+  assert.equal(samePath('/Tmp/A', '/tmp/a', 'linux'), false);
+  assert.equal(samePath('/Tmp/A', '/tmp/a', 'darwin'), true);
+  assert.equal(samePath('C:\\Temp\\A', 'c:/temp/x/../a', 'win32'), true);
+  assert.equal(samePath('C:\\Temp\\A', 'D:\\Temp\\A', 'win32'), false);
+});
+
+test('clipboard: pbcopy receives UTF-8 locale and reports a failed command', async () => {
+  const { EventEmitter } = require('node:events');
+  const { copyText } = require('../lib/clipboard');
+  const calls = [], writes = [];
+  const result = await copyText('é漢🙂', { platform: 'darwin', env: { LC_ALL: 'C', LC_CTYPE: 'C' }, stdout: {}, spawn(...args) {
+    calls.push(args);
+    const c = new EventEmitter();
+    c.stdin = new EventEmitter();
+    c.stdin.end = (text) => { writes.push(text); queueMicrotask(() => c.emit('exit', 1)); };
+    return c;
+  } });
+  assert.deepEqual(calls, [['pbcopy', [], { stdio: ['pipe', 'ignore', 'ignore'], env: { LC_ALL: '', LC_CTYPE: 'UTF-8' } }]]);
+  assert.deepEqual(writes, ['é漢🙂']);
+  assert.equal(result, 'failed');
+});
+
+function openerChild(event, error) {
+  const { EventEmitter } = require('node:events');
+  const child = new EventEmitter();
+  child.unref = () => {};
+  queueMicrotask(() => child.emit(event, error));
+  return child;
+}
+
+test('openers report asynchronous ENOENT and identify the missing Linux opener', async () => {
+  const { openUrl } = require('../lib/links');
+  const failure = Object.assign(new Error('missing opener'), { code: 'ENOENT' }), errors = [];
+  const options = { platform: 'linux', env: {}, readFile: () => 'generic',
+    spawn: () => openerChild('error', failure), onError: (...args) => errors.push(args) };
+  assert.equal(await openUrl('https://example.com', options), false);
+  assert.equal(await hd.openExternal('image.png', { ...options, platform: 'win32' }), false);
+  assert.deepEqual(errors, [[failure, 'xdg-open'], [failure, 'explorer.exe']]);
+});
+
+test('shortPath abbreviates only the home path and its descendants', () => {
+  const { shortPath } = require('../lib/text');
+  const posix = { home: '/Users/bob', platform: 'darwin' };
+  assert.equal(shortPath('/Users/bob2/x', posix), '/Users/bob2/x');
+  assert.equal(shortPath('/Users/bob', posix), '~');
+  assert.equal(shortPath('/Users/bob/x', posix), '~/x');
+  assert.equal(shortPath('/Users/bob\\x', posix), '/Users/bob\\x');
+  const win = { home: String.raw`C:\Users\Bob`, platform: 'win32' };
+  assert.equal(shortPath(String.raw`c:\users\bob\x`, win), '~\\x');
+  assert.equal(shortPath(String.raw`c:\users\bob`, win), '~');
+  assert.equal(shortPath(String.raw`c:\users\bob2\x`, win), String.raw`c:\users\bob2\x`);
+});
+
+test('stripBlock handles stray markers, repeated blocks, and CRLF', () => {
+  const { MARK_A: a, MARK_B: b, stripBlock } = hd;
+  const block = `${a}\r\nmanaged\r\n${b}\r\n`;
+  assert.equal(stripBlock(`${b}\r\nfirst\r\n${block}middle\r\n${block}end`), `${b}\r\nfirst\r\nmiddle\r\nend`);
+  assert.equal(stripBlock(`first\r\n${a} added newline\r\nmanaged\r\n${b}\r\nlast`), 'firstlast');
+  for (const text of [`${b}\n${a}\nkeep`, `${block}${a}\nkeep`, `${a}\nkeep\n${block}`]) assert.equal(stripBlock(text), text);
+});
+
+test('install warns and preserves the exact bytes of a profile with an unclosed block', (t) => {
+  const file = path.join(tmp('hopdeck-unclosed-'), 'profile.ps1');
+  const original = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`keep\r\n${hd.MARK_A}\r\nstill here`, 'utf16le')]);
+  fs.writeFileSync(file, original);
+  const logs = t.mock.method(console, 'log', () => {});
+  const result = hd.install(false, [{ file, kind: 'pwsh' }]);
+  assert.deepEqual(fs.readFileSync(file), original);
+  assert.deepEqual(result, { done: [], baks: [] });
+  assert.ok(logs.mock.calls.some(({ arguments: [line] }) => line.includes(hd.T.shortcutUnclosed(file))));
+});
+
+test('atomic JSON writes preserve the target on rename failure and isolate overlapping writers', () => {
+  const { writeJsonAtomic, readJsonSafe } = require('../lib/atomic');
+  const dir = tmp('hopdeck-atomic-'), file = path.join(dir, 'cache.json');
+  writeJsonAtomic(file, { writer: 0 });
+  assert.throws(() => writeJsonAtomic(file, { writer: 1 }, { rename() { throw new Error('rename failed'); } }), /rename failed/);
+  assert.deepEqual(readJsonSafe(file), { status: 'ok', value: { writer: 0 } });
+  assert.deepEqual(fs.readdirSync(dir), ['cache.json']);
+  writeJsonAtomic(file, { writer: 1 }, { rename(outer, target) {
+    writeJsonAtomic(file, { writer: 2 }, { rename(inner, dest) {
+      assert.notEqual(inner, outer);
+      assert.deepEqual(JSON.parse(fs.readFileSync(outer, 'utf8')), { writer: 1 });
+      fs.renameSync(inner, dest);
+    } });
+    assert.deepEqual(readJsonSafe(target).value, { writer: 2 });
+    fs.renameSync(outer, target);
+  } });
+  assert.deepEqual(readJsonSafe(file).value, { writer: 1 });
+  assert.deepEqual(fs.readdirSync(dir), ['cache.json']);
+  let attempts = 0;
+  writeJsonAtomic(file, { writer: 3 }, { platform: 'win32', rename(temp, dest) {
+    if (++attempts === 1) throw Object.assign(new Error('busy'), { code: 'EPERM' });
+    fs.renameSync(temp, dest);
+  } });
+  assert.equal(attempts, 2);
+  assert.deepEqual(fs.readdirSync(dir), ['cache.json']);
+});
+
+test('config loader backs up corrupt bytes once and keeps the latest three backups', () => {
+  const { readJsonSafe, writeJsonAtomic } = require('../lib/atomic');
+  const dir = tmp('hopdeck-corrupt-'), file = path.join(dir, 'cfg.json');
+  assert.equal(readJsonSafe(file).status, 'missing');
+  const backups = () => fs.readdirSync(dir).filter((name) => name.startsWith('cfg.json.corrupt-')).sort();
+  for (let i = 0; i < 4; i++) {
+    fs.writeFileSync(file, '{broken ' + i);
+    assert.equal(readJsonSafe(file).status, 'corrupt');
+    const defaults = { pinned: [] };
+    assert.equal(hd.loadCfg(file, defaults), true);
+    assert.deepEqual(defaults, { pinned: [] });
+    const first = backups();
+    assert.equal(hd.loadCfg(file, defaults), true);
+    assert.deepEqual(backups(), first);
+    writeJsonAtomic(file, { pinned: ['saved'] });
+    assert.equal(hd.loadCfg(file, defaults), true);
+    assert.deepEqual(defaults, { pinned: ['saved'] });
+  }
+  assert.deepEqual(backups().map((name) => fs.readFileSync(path.join(dir, name), 'utf8')), ['{broken 1', '{broken 2', '{broken 3']);
+});
+
+test('crash shutdown restores first, tolerates failures, and runs once', () => {
+  const steps = [], crash = new Error('crash');
+  const shutdown = hd.createShutdown({
+    restore() { steps.push('restore'); shutdown(129); throw new Error('closed tty'); },
+    cleanup: [() => { steps.push('clean'); throw new Error('cleanup failed'); }, () => steps.push('close')],
+    report(error) { steps.push(error.stack); },
+    exit(code) { steps.push(code); },
+  });
+  shutdown(1, crash);
+  shutdown(0);
+  assert.deepEqual(steps, ['restore', 'clean', 'close', crash.stack, 1]);
+});
+
+test('Claude async scan and cache-first grouping match synchronous history', async (t) => {
+  const hist = require('../lib/history');
+  const dir = path.join(fx.cfg, 'projects', '-fallback-cwd');
+  fs.mkdirSync(dir);
+  const add = (id, message, at, uuid) => {
+    const file = path.join(dir, id + '.jsonl');
+    fs.writeFileSync(file, linea({ ...usuario(message), cwd: undefined, uuid, timestamp: at }));
+    fs.utimesSync(file, new Date(at), new Date(at));
+  };
+  add('part-1', 'continuación', '2025-01-01T00:00:00Z', 'shared-root');
+  add('part-2', 'continuación', '2025-01-02T00:00:00Z', 'shared-root');
+  add('duplicate', 'continuación', '2025-01-02T00:00:00Z');
+  fs.writeFileSync(path.join(dir, 'empty.jsonl'), '');
+  const blocked = path.join(dir, 'unreadable.jsonl');
+  fs.writeFileSync(blocked, linea(usuario('hidden')));
+  const open = fs.openSync, openAsync = fs.promises.open;
+  const deny = (file) => { if (file === blocked) throw Object.assign(new Error('Permission denied'), { code: 'EACCES' }); };
+  t.mock.method(fs, 'openSync', (file, ...args) => { deny(file); return open(file, ...args); });
+  const io = { ...fs.promises, async open(file, ...args) { deny(file); return openAsync(file, ...args); } };
+  try {
+    const sync = hist.projectDirs().map(hist.buildProject).filter(Boolean).sort((a, b) => b.mtime - a.mtime);
+    const index = hist.cacheLoad().files;
+    for (const file of Object.keys(index)) if (path.dirname(file) === dir) delete index[file];
+    const asyncScan = await hist.createProjectScanner({ io }).scanProjectsAsync({ concurrency: 3 });
+    assert.deepEqual(asyncScan, sync);
+    assert.deepEqual(hist.projectsFromCache(), sync);
+    const folded = asyncScan.find((p) => p.key === '-fallback-cwd');
+    assert.equal(folded.cwd, '/fallback/cwd');
+    assert.deepEqual(folded.sessions.find((s) => s.id === 'part-2').prior, ['part-1']);
+    assert.ok(folded.sessions.every((s) => s.dup));
+    assert.equal(index[path.join(dir, 'empty.jsonl')].d, null);
+    assert.equal(index[blocked].d, null);
+    const historyOnly = (projects) => projects.filter((p) => p.key !== '__cwd');
+    assert.deepEqual(historyOnly(await hd.scanAsync()), historyOnly(hd.scan()));
+  } finally { fs.rmSync(dir, { recursive: true }); }
+});
+
+test('Claude incremental scan polls hot files, directory changes and a full cold rotation', async () => {
+  const hist = require('../lib/history');
+  const dir = tmp('hopdeck-incremental-'), time = Date.now();
+  const fixture = (spec) => makeFixture(dir, spec);
+  const { cfg } = fixture([
+    { name: 'alpha', sessions: [{ id: 'hot', first: 'Hot' }, ...['c1', 'c2', 'c3'].map((id) => ({ id, first: id, ageH: 100 }))] },
+    { name: 'beta', sessions: [{ id: 'gone', first: 'Gone' }] },
+  ]);
+  const projects = path.join(cfg, 'projects'), alpha = path.join(projects, 'alpha');
+  const listed = [], stats = [];
+  const io = {
+    ...fs.promises,
+    readdir(file, options) { listed.push(file); return fs.promises.readdir(file, options); },
+    stat(file) { stats.push(file); return fs.promises.stat(file); },
+  };
+  let now = time, watches = 0;
+  const scanner = hist.createProjectScanner({ root: projects, io, platform: 'linux', wsl: false,
+    watch() { watches++; throw new Error('watch unavailable'); }, now: () => now, reloadMs: 100, sweepMs: 300 });
+  scanner.watchProjects(() => assert.fail('polling fallback has no watcher'));
+  assert.equal(watches, 1);
+  const scan = async () => { now += 100; return (await scanner.scanProjectsAsync()).flatMap((p) => p.sessions); };
+  const title = (file, text) => fs.appendFileSync(path.join(alpha, file + '.jsonl'), linea({ type: 'custom-title', customTitle: text }));
+  await scan();
+  listed.length = stats.length = 0;
+  title('hot', 'Hot appended'); title('c3', 'Cold appended');
+  const first = await scan();
+  assert.equal(first.find((s) => s.id === 'hot').title, 'Hot appended');
+  assert.equal(first.find((s) => s.id === 'c3').title, 'c3');
+  assert.deepEqual(listed, [projects]);
+  assert.deepEqual(stats.filter((f) => /c[123]\.jsonl$/.test(f)).map((f) => path.basename(f)), ['c1.jsonl']);
+  assert.equal((await scan()).find((s) => s.id === 'c3').title, 'c3');
+  assert.equal((await scan()).find((s) => s.id === 'c3').title, 'Cold appended');
+  fixture([{ name: 'alpha', sessions: [{ id: 'new', first: 'Added' }] }]);
+  fs.utimesSync(alpha, new Date(now + 1000), new Date(now + 1000));
+  assert.ok((await scan()).some((s) => s.id === 'new'));
+  fs.unlinkSync(path.join(alpha, 'new.jsonl'));
+  fs.utimesSync(alpha, new Date(now + 2000), new Date(now + 2000));
+  assert.ok(!(await scan()).some((s) => s.id === 'new'));
+  fixture([{ name: 'gamma', sessions: [{ id: 'new-project', first: 'Added project' }] }]);
+  assert.ok((await scan()).some((s) => s.id === 'new-project'));
+  fs.rmSync(path.join(projects, 'beta'), { recursive: true });
+  assert.ok(!(await scan()).some((s) => s.id === 'gone'));
+  scanner.closeWatcher();
+});
+
+test('Claude cache saves first full scan, throttles periodic writes, and flushes on demand', async () => {
+  // Fresh module and cache clock, so prior sync fixture calls cannot affect this test.
+  const mod = require.resolve('../lib/history');
+  const previous = require.cache[mod], oldCache = process.env.HOPDECK_CACHE;
+  const dir = tmp('hopdeck-save-'), file = path.join(dir, 'cache.json');
+  const { cfg } = makeFixture(dir, [{ name: 'alpha', sessions: [{ id: 'test', first: 'Original' }] }]);
+  const root = path.join(cfg, 'projects'), session = path.join(root, 'alpha', 'test.jsonl');
+  process.env.HOPDECK_CACHE = file; delete require.cache[mod];
+  const hist = require(mod);
+  require.cache[mod] = previous; process.env.HOPDECK_CACHE = oldCache;
+  let time = Date.now();
+  const scanner = hist.createProjectScanner({ root, now: () => time });
+  const scan = () => scanner.scanProjectsAsync();
+  const onDisk = () => JSON.parse(fs.readFileSync(file)).files[session].d.title;
+  const append = (customTitle) => fs.appendFileSync(session, linea({ type: 'custom-title', customTitle }));
+  await scan();
+  assert.equal(onDisk(), 'Original');
+  time += 59999; append('Changed');
+  assert.equal((await scan())[0].sessions[0].title, 'Changed');
+  assert.equal(onDisk(), 'Original');
+  time++; await scan();
+  assert.equal(onDisk(), 'Changed');
+  append('Shutdown'); await scan();
+  assert.equal(onDisk(), 'Changed');
+  hist.cacheSave();
+  assert.equal(onDisk(), 'Shutdown');
+});
+
+test('config memo reads each path once and retains bytes for corrupt-file recovery', () => {
+  const { memoizeConfig } = require('../lib/config');
+  const reads = [], bytes = Buffer.from('{');
+  const read = memoizeConfig((file, corrupt) => {
+    reads.push(file);
+    if (file === 'bad') { corrupt(bytes); return { status: 'corrupt' }; }
+    return { status: 'ok', value: { theme: 'dark', defaultProvider: 'claude' } };
+  });
+  assert.equal(read('good').value.defaultProvider, 'claude');
+  assert.equal(read('good').value.theme, 'dark');
+  const settings = {}; assert.equal(hd.loadCfg('good', settings, read), true);
+  assert.equal(settings.theme, 'dark');
+  assert.equal(read('bad').status, 'corrupt');
+  assert.equal(read('bad', (raw) => assert.equal(raw, bytes)).status, 'corrupt');
+  assert.deepEqual(reads, ['good', 'bad']);
+});
+
+test('Claude watcher debounces changes, prioritizes a dirty cold file, and closes on error', async () => {
+  const { EventEmitter } = require('events');
+  const hist = require('../lib/history');
+  const dir = tmp('hopdeck-watch-'), { cfg } = makeFixture(dir, [{
+    name: 'alpha', sessions: ['c1', 'c2', 'c3'].map((id) => ({ id, first: id, ageH: 100 })),
+  }]);
+  const root = path.join(cfg, 'projects');
+  const watcher = new EventEmitter();
+  let notify, closed = 0, count = 0;
+  watcher.close = () => { closed++; };
+  const scanner = hist.createProjectScanner({ root, platform: 'linux', wsl: false,
+    watch(target, options, onEvent) { assert.equal(target, root); assert.equal(options.recursive, true); notify = onEvent; return watcher; } });
+  await scanner.scanProjectsAsync();
+  let timer;
+  const changed = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('watcher timeout')), 2000);
+    scanner.watchProjects(() => { count++; resolve(); });
+  });
+  const cold = path.join('alpha', 'c3.jsonl');
+  fs.appendFileSync(path.join(root, cold), linea({ type: 'custom-title', customTitle: 'Watch change' }));
+  notify('change', cold); notify('change', cold);
+  try { await changed; } finally { clearTimeout(timer); }
+  assert.equal(count, 1);
+  const fresh = await scanner.scanProjectsAsync();
+  assert.equal(fresh[0].sessions.find((s) => s.id === 'c3').title, 'Watch change');
+  watcher.emit('error', new Error('watch lost'));
+  scanner.closeWatcher();
+  assert.equal(closed, 1);
+});
+
+test('image worker preserves PNG/JPEG pixels, half blocks and Sixel, including fallback', async (t) => {
+  const { createImageWorker } = require('../lib/image-worker'), { encodeSixel } = require('../lib/sixel');
+  const png = makePNG(4, 2, (x, y) => [x * 60, y * 200, 99, 110]);
+  const jpeg = require('jpeg-js').encode({ width: 4, height: 2, data: Buffer.alloc(32, 150) }, 85).data;
+  const worker = createImageWorker(), fallback = createImageWorker({ makeWorker() { throw new Error('Worker unavailable'); } });
+  t.after(() => Promise.all([worker.close(), fallback.close()]));
+  for (const bytes of [png, jpeg]) {
+    const img = { data: bytes.toString('base64') }, expected = hd.decodeImage(img);
+    for (const pool of [worker, fallback]) {
+      const result = await pool.request({ img, layout: { maxW: 4, maxH: 2 } });
+      assert.deepEqual(result.decoded, expected);
+      const rgb = hd.scaleBox(expected.rgba, 4, 2, 4, 2);
+      assert.deepEqual(result.display, hd.halfBlocks(rgb, 4, 2));
+      const { decoded } = result;
+      const sixel = await pool.request({ decoded, layout: { maxW: 4, maxH: 2, cw: 1, ch: 1 } });
+      assert.equal(sixel.display, encodeSixel(rgb, 4, 2));
+      assert.deepEqual(sixel.decoded, expected);
+      if (pool === worker) assert.equal(decoded.rgba.byteLength, 0);
+    }
+  }
+});
+
+test('PNG decoder bounds inflation by the declared scanline size', () => {
+  const png = makePNG(16, 16, () => [255, 0, 0, 255]);
+  png.writeUInt32BE(1, 16); // los datos descomprimidos siguen conteniendo las 16 columnas
+  assert.throws(() => hd.decodePNG(png), { code: 'ERR_BUFFER_TOO_LARGE' });
+});
+
+test('image worker drops stale running and queued results and continues serving current requests', async (t) => {
+  const { createImageWorker } = require('../lib/image-worker');
+  const pool = createImageWorker(); t.after(() => pool.close());
+  const img = { data: makePNG(2, 2, () => [255, 0, 0, 255]).toString('base64') };
+  let current = true;
+  const first = pool.request({ img }, () => current), queued = pool.request({ img }, () => current);
+  current = false;
+  assert.deepEqual(await Promise.all([first, queued]), [null, null]);
+  assert.deepEqual((await pool.request({ img })).decoded, hd.decodeImage(img));
+});
+
+test('LRU bounds entries and bytes, promotes hits and accounts for replacements', () => {
+  const { LRU } = require('../lib/lru');
+  const cache = new LRU(2, 10);
+  cache.set('a', 1, 4); cache.set('b', 2, 4);
+  assert.equal(cache.get('a'), 1);
+  cache.set('c', 3, 4);
+  assert.equal(cache.get('b'), undefined);
+  cache.set('a', 4, 8);
+  assert.equal(cache.get('c'), undefined);
+  assert.equal(cache.bytes, 8);
+  cache.set('a', 5, 11);
+  assert.equal(cache.size, 0);
+  assert.equal(cache.bytes, 0);
+  cache.set('a', 1); cache.set('b', 2, 6); cache.weigh('a', 6);
+  assert.equal(cache.get('a'), undefined, 'weighing an older pending entry preserves the access order');
+  assert.equal(cache.bytes, 6);
+});
+
+test('hub caches enforce their entry bounds and IMG enforces its byte budget', () => {
+  for (const [name, limit] of Object.entries({ IMG: 3, PREV: 200, GITC: 32, BRANCH: 256, STATS: 12 })) {
+    const cache = hd[name], keys = Array.from({ length: limit + 1 }, () => Symbol(name));
+    for (const key of keys) cache.set(key, name);
+    assert.equal(cache.size, limit, name);
+    assert.equal(cache.get(keys[0]), undefined, name);
+    assert.equal(cache.get(keys.at(-1)), name);
+    for (const key of keys) cache.delete(key);
+  }
+  const a = Symbol(), b = Symbol();
+  hd.IMG.set(a, 'a', 80 * 1024 * 1024); hd.IMG.set(b, 'b', 80 * 1024 * 1024);
+  assert.equal(hd.IMG.get(a), undefined);
+  assert.equal(hd.IMG.bytes, 80 * 1024 * 1024);
+  hd.IMG.delete(b);
+});
+
+test('gallery prunes both decoded and rendered entries outside current ±2', () => {
+  const entries = Array.from({ length: 10 }, (_, i) => [i, {}]);
+  const g = { i: 4, dec: new Map(entries), cache: new Map(entries) };
+  hd.pruneGallery(g);
+  assert.deepEqual([...g.dec.keys()], [2, 3, 4, 5, 6]);
+  assert.deepEqual([...g.cache.keys()], [2, 3, 4, 5, 6]);
+  g.i = 9; hd.pruneGallery(g);
+  assert.equal(g.dec.size + g.cache.size, 0);
+});
+
+test('background intervals default to focused, catch up once, and slow idle chat polling only when unfocused', () => {
+  const { createBackground } = require('../lib/background');
+  const intervals = new Map(), timeouts = new Map(), calls = [];
+  let busy = false;
+  const timer = (timers) => (fn, ms) => { const id = { unref() {} }; timers.set(id, { fn, ms }); return id; };
+  const ticks = () => [...intervals.values()].forEach(({ fn }) => fn());
+  const pollMs = () => [...timeouts.values()].map(({ ms }) => ms);
+  const bg = createBackground({ reload: () => calls.push('reload'), git: () => calls.push('git'), poll: () => calls.push('poll'),
+    working: () => busy, reloadMs: 20000, interval: timer(intervals), timeout: timer(timeouts),
+    cancelInterval: (id) => intervals.delete(id), cancelTimeout: (id) => timeouts.delete(id) });
+  bg.start();
+  assert.deepEqual([...intervals.values()].map(({ ms }) => ms), [20000, 4000]);
+  assert.deepEqual(pollMs(), [400]);
+  ticks(); ticks();
+  assert.deepEqual(calls.splice(0), ['reload', 'git', 'reload', 'git']);
+  bg.focus(false); ticks(); ticks();
+  assert.deepEqual(pollMs(), [1000]);
+  const [id, { fn }] = timeouts.entries().next().value;
+  timeouts.delete(id); fn();
+  assert.deepEqual(calls.splice(0), ['poll']);
+  busy = true; bg.update(); assert.deepEqual(pollMs(), [400]);
+  bg.focus(true); bg.focus(true);
+  assert.deepEqual(calls, ['reload', 'git']);
+  bg.close(); assert.equal(intervals.size + timeouts.size, 0);
+});
+
+test('git refresh backs off on unchanged worktree files, then refreshes on change or after 60 s', async () => {
+  const { refreshGit } = require('../lib/git');
+  const cwd = path.join(root, 'git-backoff'), gitdir = path.join(root, 'worktree-metadata');
+  fs.mkdirSync(cwd); fs.mkdirSync(gitdir); fs.writeFileSync(path.join(cwd, '.git'), 'gitdir: ../worktree-metadata\n');
+  let now = 0, reads = 0;
+  const options = { now: () => now, read: async () => ++reads };
+  const first = await refreshGit(cwd, undefined, options);
+  now = 59999;
+  assert.equal(await refreshGit(cwd, first, options), first);
+  now = 60000;
+  const forced = await refreshGit(cwd, first, options);
+  assert.equal(forced.data, 2);
+  fs.writeFileSync(path.join(gitdir, 'HEAD'), 'ref: refs/heads/main\n');
+  assert.equal((await refreshGit(cwd, forced, options)).data, 3);
+});
+
+test('mouse motion coalesces per frame and preserves press, wheel and release order', () => {
+  const { coalesceMouse } = require('../lib/background');
+  const calls = [], frames = [], motion = [];
+  const mouse = coalesceMouse((b, x, _, type, moved) => { calls.push([b, x, type]); if (moved) motion.push(x); }, (fn, ms) => {
+    assert.equal(ms, 16); frames.push(fn); return {};
+  });
+  mouse(0, 1, 1, 'M'); mouse(32, 2, 1, 'M'); mouse(32, 3, 1, 'M');
+  mouse(0, 3, 1, 'm'); mouse(35, 4, 1, 'M'); mouse(35, 5, 1, 'M'); mouse(64, 5, 1, 'M');
+  assert.deepEqual(calls, [[0, 1, 'M']]);
+  frames.shift()();
+  assert.deepEqual(calls, [[0, 1, 'M'], [32, 3, 'M'], [0, 3, 'm']]);
+  frames.shift()();
+  assert.deepEqual(calls.slice(3), [[35, 5, 'M'], [64, 5, 'M']]);
+  assert.equal(frames.length, 0);
+  mouse(0, 1, 1, 'M'); mouse(32, 2, 1, 'M'); mouse(32, 1, 1, 'M'); mouse(0, 1, 1, 'm');
+  frames.shift()();
+  assert.deepEqual(calls.slice(-3), [[0, 1, 'M'], [32, 1, 'M'], [0, 1, 'm']]);
+  assert.deepEqual(motion, [3, 5, 1], 'coalescing retains that a drag moved away and back');
+});
+
+test('deep search uses cached lengths and asynchronously stats only unknown paths', async () => {
+  const { deepSearch, MAX_SIZE } = require('../lib/deepsearch');
+  const known = path.join(root, 'deep-known'), unknown = path.join(root, 'deep-unknown');
+  fs.writeFileSync(known, 'needle'); fs.writeFileSync(unknown, 'needle');
+  const hits = [], stats = [];
+  const { done } = deepSearch([{ file: known, size: 6 }, unknown, { file: 'oversized', size: MAX_SIZE + 1 }],
+    'needle', (file) => hits.push(file), { threads: 1, stat: async (file) => { stats.push(file); return fs.promises.stat(file); } });
+  await done;
+  assert.deepEqual(stats, [unknown]);
+  assert.deepEqual(hits.sort(), [known, unknown]);
 });

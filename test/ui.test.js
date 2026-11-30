@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { tmp, makeFixture, makePNG, launchHub } = require('./helpers');
+const { tmp, makeFixture, makePNG, launchHub, cleanHopdeckEnv } = require('./helpers');
 
 let available = true;
 try { require('@lydell/node-pty'); require('@xterm/headless'); } catch { available = false; }
@@ -310,7 +310,7 @@ test('hopdeck uninstall en una terminal: pregunta, Enter cancela sin tocar nada 
   const ptyMod = require('@lydell/node-pty');
   const root = tmp('hopdeck-ui-un-'); const perfil = path.join(root, 'perfil.sh'), cfg = path.join(root, 'cfg.json'), cache = path.join(root, 'cache.json');
   const crear = () => { fs.writeFileSync(perfil, 'export A=1\n# >>> hopdeck >>>\nclaude() { :; }\n# <<< hopdeck <<<\n'); fs.writeFileSync(cfg, '{"pinned":["/x"]}'); fs.writeFileSync(cache, '{"v":2,"files":{}}'); };
-  const env = { ...process.env, HOPDECK_CONFIG: cfg, HOPDECK_CACHE: cache, HOPDECK_PROFILES: perfil, HOPDECK_LANG: 'es', HOPDECK_NOPROMPT: '1', HOPDECK_NO_NPM: '1', COLORTERM: 'truecolor' };
+  const env = { ...cleanHopdeckEnv(), HOPDECK_CONFIG: cfg, HOPDECK_CACHE: cache, HOPDECK_PROFILES: perfil, HOPDECK_LANG: 'es', HOPDECK_NOPROMPT: '1', HOPDECK_NO_NPM: '1', COLORTERM: 'truecolor' };
   const strip = (x) => x.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
   const ejecutar = (respuesta) => new Promise((resolve) => {
     const p = ptyMod.spawn(process.execPath, [path.join(__dirname, '..', 'bin', 'hopdeck.js'), 'uninstall'], { name: 'xterm-256color', cols: 110, rows: 30, cwd: root, env });
@@ -766,6 +766,7 @@ test('búsqueda en el contenido: si ningún título coincide, se busca sola dent
     assert.doesNotMatch(h.lines().slice(2, 12).join('\n'), /Sesión dos/, 'y la que no la menciona, no');
     assert.match(h.lines().slice(2, 12).join('\n'), /⌕/, 'marcada con ⌕: coincide dentro del texto, no en el título');
     h.write('\x1b');
+    await h.waitGone(/⌕ zanahoria/, 'Esc limpia la búsqueda antes del siguiente atajo');
     // con coincidencias en los títulos no se rastrea el contenido; Tab sí lo pide
     h.write('/'); await h.sleep(150); h.write('sesion');
     await h.waitFor(/2 resultados/, '«sesion» (sin tilde) encuentra «Sesión uno» y «Sesión dos»');
@@ -807,4 +808,83 @@ test('búsqueda: un clic en la fila de arriba de la lista empieza a buscar', opt
     h.write('uno');
     await h.waitFor(/1 resultado/, 'se escribe directamente');
   } finally { await h.close(); }
+});
+
+test('F1 split across writes returns focus to the list while the chat streams', opts, async () => {
+  const root = tmp('hopdeck-ui-split-f1-'), fx = makeFixture(root, [alpha()]);
+  const h = launchHub({ root, fx, cwd: fx.cwds.alpha, env: { FAKE_STREAM: '1', FAKE_MODE: 'mouse' } });
+  try {
+    await h.waitFor(/Sesión uno/, 'lista de proyectos');
+    h.write('n');
+    await h.waitFor(/stream \d+/, 'salida continua del chat');
+    await h.waitFor(/\[F1\] lista/, 'foco en el chat');
+    h.write('\x1b'); await h.sleep(5); h.write('OP');
+    await h.waitFor(/\[Ctrl\+P\] saltar/, 'F1 devuelve el foco a la lista');
+    h.write('\x1bOQHOPDECK_TEST_STOP_STREAM\rprobe\r');
+    await h.waitFor(/eco: probe/, 'el chat recibe texto al volver con F2');
+    assert.doesNotMatch(h.screen(), /eco: .*OP/);
+  } finally { await h.close(); }
+});
+
+test('full screen ignores Alt+x and handles a lone Esc', opts, async () => {
+  const root = tmp('hopdeck-ui-alt-'), fx = makeFixture(root, [alpha()]);
+  const h = launchHub({ root, fx, cwd: fx.cwds.alpha, env: { HOPDECK_NOEMBED: '1', HOPDECK_NOTMUX: '1' } });
+  try {
+    await h.waitFor(/Sesión uno/, 'lista a pantalla completa');
+    h.write('\x1bx/');
+    await h.waitFor(/│ \/ .*Tab/, 'Alt+x mantiene abierta la lista y / activa la búsqueda');
+    h.write('alpha');
+    await h.waitFor(/│ \/ alpha/, 'búsqueda activa');
+    h.write('\x1b');
+    await h.waitGone(/│ \/ alpha/, 'Esc sale de la búsqueda');
+    assert.equal(h.exited, false);
+  } finally { await h.close(); }
+});
+
+test('SIGHUP restores the terminal, removes image exports, and exits with 129', { ...opts, skip: opts.skip || process.platform === 'win32' }, async () => {
+  const root = tmp('hopdeck-ui-hup-'), log = path.join(root, 'opened.log');
+  const png = makePNG(4, 2, () => [255, 0, 0, 255]).toString('base64');
+  const fx = makeFixture(root, [alpha({ first: '[Image #1] mira esta imagen', image: png })]);
+  const h = launchHub({ root, fx, cwd: fx.cwds.alpha, env: { FAKE_PRINT: 'aquí va [Image #1]', HOPDECK_OPEN_LOG: log } });
+  let exit, out = '';
+  h.p.onExit((event) => { exit = event; });
+  h.p.onData((data) => { out += data; });
+  try {
+    await h.waitFor(/Sesión dos/, 'lista');
+    const one = h.find('Sesión uno'); h.mouse(0, 5, one.y); h.mouse(0, 5, one.y, 'm');
+    await h.waitFor(/aquí va \[Image #1\]/, 'chat');
+    const marker = h.find('[Image #1]', 40);
+    h.mouse(0, marker.x + 3, marker.y); h.mouse(0, marker.x + 3, marker.y, 'm');
+    await h.waitFor(/\[Image #1\] abierta en el visor/, 'exportación');
+    const exported = path.dirname(fs.readFileSync(log, 'utf8').trim());
+    assert.ok(fs.existsSync(exported));
+    out = '';
+    process.kill(h.p.pid, 'SIGHUP');
+    for (let i = 0; i < 100 && (!exit || !out.includes('\x1b[?1049l')); i++) await h.sleep(50);
+    assert.equal(exit?.exitCode, 129);
+    for (const mode of [1000, 1002, 1003, 1006, 1004, 1049]) assert.ok(out.includes(`\x1b[?${mode}l`), `reset mode ${mode}`);
+    assert.ok(out.includes('\x1b[?25h'));
+    assert.ok(!fs.existsSync(exported));
+  } finally { await h.close(); }
+});
+
+test('Claude warm startup paints the cached list and keeps the selected session across reload', opts, async () => {
+  const root = tmp('hopdeck-ui-warm-'), fx = makeFixture(root, [alpha()]);
+  const cwd = fx.cwds.alpha, cache = path.join(root, 'cache.json'), config = path.join(root, 'cfg.json');
+  const profile = path.join(root, 'profile.jsonl');
+  const seed = launchHub({ root, fx, cwd });
+  try {
+    await seed.waitFor(/Sesión dos/, 'cold list');
+    assert.ok(fs.existsSync(cache));
+  } finally { await seed.close(); seed.term.dispose(); }
+  fs.writeFileSync(config, JSON.stringify({ welcomeSeen: true, last: { open: 'alpha', e: { t: 's', pk: 'alpha', sid: 'e2' } } }));
+  const h = launchHub({ root, fx, cwd, env: { HOPDECK_PROFILE: profile, HOPDECK_RELOAD_MS: '500' } });
+  try {
+    await h.waitFor(/▌ +Sesión dos/, 'cached list with restored selection');
+    const log = fs.readFileSync(profile, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.ok(log.findIndex((r) => r.ev === 'firstListRender') < log.findIndex((r) => r.ev === 'scanStart'));
+    makeFixture(root, [{ name: 'alpha', sessions: [{ id: 'insert', first: 'shown after reload', ai: 'Sesión nueva', ageH: 0.5 }] }]);
+    await h.waitFor(/Sesión nueva/, 'new session after reload');
+    assert.match(h.screen(), /▌ +Sesión dos/);
+  } finally { await h.close(); h.term.dispose(); }
 });
