@@ -1008,11 +1008,11 @@ test('estadísticas: mensajes, tokens, herramientas y modelo de una conversació
   fs.writeFileSync(f, base.join('\n') + '\n');
   const st = stats.newState(); await stats.update(st, f);
   let r = stats.summary(st);
-  assert.deepEqual(r, { msgs: 4, tok: 1160 + 3, tools: 3, model: 'claude-opus-4-5-20251101' }, 'usuario (2) + mensajes de Claude (2); tokens: el mayor valor de cada mensaje; el aviso interno y el subagente no cuentan');
+  assert.deepEqual(r, { msgs: 4, tok: 1160 + 3, tools: 3, model: 'claude-opus-4-5-20251101', usd: null, usdPartial: false }, 'usuario (2) + mensajes de Claude (2); tokens: el mayor valor de cada mensaje; el aviso interno y el subagente no cuentan');
   const antes = st.pos;
   fs.appendFileSync(f, asst('m3', [tool('t4')], { input_tokens: 7, output_tokens: 3 }, 'claude-sonnet-5-5') + '\n' + user('otra'));  // la última línea aún sin terminar
   await stats.update(st, f); r = stats.summary(st);
-  assert.deepEqual(r, { msgs: 5, tok: 1163 + 10, tools: 4, model: 'claude-sonnet-5-5' }, 'suma solo lo nuevo; la línea incompleta espera');
+  assert.deepEqual(r, { msgs: 5, tok: 1163 + 10, tools: 4, model: 'claude-sonnet-5-5', usd: (7 * 2 + 3 * 10) / 1e6, usdPartial: true }, 'suma solo lo nuevo; la línea incompleta espera; el coste solo cuenta el modelo con precio y avisa de que es parcial');
   assert.ok(st.pos > antes);
   fs.appendFileSync(f, '\n'); await stats.update(st, f);
   assert.equal(stats.summary(st).msgs, 6, 'al completarse la línea, cuenta');
@@ -1021,6 +1021,36 @@ test('estadísticas: mensajes, tokens, herramientas y modelo de una conversació
 
   assert.deepEqual([999, 1000, 1234, 45200, 206900000, 3.2e9].map(stats.fmtNum), ['999', '1K', '1.2K', '45.2K', '206.9M', '3.2B']);
   assert.deepEqual(['claude-opus-4-5-20251101', 'claude-sonnet-5-5', 'claude-haiku-4', 'otro-modelo'].map(stats.modelShort), ['opus', 'sonnet', 'haiku', 'otro-modelo']);
+});
+
+test('estadísticas: el coste estimado usa el precio de cada modelo, la caché de 5 min y de 1 h, el modo rápido y no inventa lo que no conoce', async () => {
+  const stats = require('../lib/stats'); const pricing = require('../lib/pricing'); const d = tmp('hopdeck-cost-'); const f = path.join(d, 's.jsonl');
+  const asst = (id, model, usage) => JSON.stringify({ parentUuid: null, isSidechain: false, message: { model, id, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage }, type: 'assistant' });
+  const usd = async (lines) => { fs.writeFileSync(f, lines.join('\n') + '\n'); const st = stats.newState(); await stats.update(st, f); return stats.summary(st); };
+  const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-12, a + ' ≠ ' + b);
+  // Opus 5.5: entrada 4 $, salida 20 $, lectura de caché 0,05× la entrada, escritura de 5 min 1,25×
+  let r = await usd([asst('a', 'claude-opus-5-5', { input_tokens: 1000, output_tokens: 500, cache_creation_input_tokens: 2000, cache_read_input_tokens: 10000 })]);
+  near(r.usd, (1000 * 4 + 500 * 20 + 2000 * 4 * 1.25 + 10000 * 4 * 0.05) / 1e6); assert.equal(r.usdPartial, false);
+  // la escritura de 1 h cuesta el doble de la entrada; solo esa parte
+  r = await usd([asst('a', 'claude-opus-5-5', { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 3000, cache_creation: { ephemeral_5m_input_tokens: 2000, ephemeral_1h_input_tokens: 1000 } })]);
+  near(r.usd, (2000 * 4 * 1.25 + 1000 * 4 * 2) / 1e6);
+  // una lectura de caché de Fable 5.2 cuesta 0,025× y la de un modelo sin multiplicador propio, 0,1×
+  near((await usd([asst('a', 'claude-fable-5-2', { cache_read_input_tokens: 1e6 })])).usd, 8 * 0.025);
+  near((await usd([asst('a', 'claude-opus-4-8', { cache_read_input_tokens: 1e6 })])).usd, 5 * 0.1);
+  // el mismo mensaje en varias líneas cuenta una vez (el mayor uso), con la fecha en el identificador del modelo
+  r = await usd([asst('a', 'claude-sonnet-4-6-20260101', { input_tokens: 100, output_tokens: 10 }), asst('a', 'claude-sonnet-4-6-20260101', { input_tokens: 100, output_tokens: 90 })]);
+  near(r.usd, (100 * 3 + 90 * 15) / 1e6);
+  // modo rápido: el doble
+  near((await usd([asst('a', 'claude-opus-5-5', { output_tokens: 1000, speed: 'fast' })])).usd, 2 * 1000 * 20 / 1e6);
+  // Haiku 5.5 cobra más cuando la entrada de un mensaje pasa de 100 000 tokens
+  near((await usd([asst('a', 'claude-haiku-5-5', { input_tokens: 100000, output_tokens: 1000 })])).usd, (100000 * 0.1 + 1000 * 0.5) / 1e6);
+  near((await usd([asst('a', 'claude-haiku-5-5', { input_tokens: 100001, output_tokens: 1000 })])).usd, (100001 * 0.5 + 1000 * 2.5) / 1e6);
+  // un modelo sin precio no se valora; mezclado con uno valorado, el total es parcial; <synthetic> y mensajes sin tokens no cuentan como sin precio
+  r = await usd([asst('a', 'modelo-nuevo', { input_tokens: 5, output_tokens: 5 })]); assert.equal(r.usd, null); assert.equal(r.usdPartial, false);
+  r = await usd([asst('a', 'modelo-nuevo', { input_tokens: 5 }), asst('b', 'claude-opus-5-5', { output_tokens: 10 }), asst('c', '<synthetic>', {})]);
+  near(r.usd, 10 * 20 / 1e6); assert.equal(r.usdPartial, true);
+  assert.equal(pricing.cost('modelo-nuevo', { i: 1, o: 1, cc: 0, c1: 0, cr: 0 }), null);
+  assert.deepEqual([0.026, 9.994, 87.4, 999.4, 1234, 25000].map(stats.fmtUsd), ['$0.03', '$9.99', '$87', '$999', '$1.2K', '$25K']);
 });
 
 test('mascota: se dibuja a cualquier tamaño con medios bloques, deja transparente el fondo, y "hopdeck mascot" la imprime', () => {

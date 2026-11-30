@@ -2,6 +2,9 @@
 
 ## Sin publicar
 
+### Nuevo
+- La fila del título del chat añade `COST ≈$12.40`: el coste estimado de la conversación a precio de API, calculado con el modelo de cada mensaje y con la caché de lectura y de escritura (5 min y 1 h) y el modo rápido. Es un equivalente, no lo que pagas con una suscripción. Si hay mensajes de un modelo sin precio conocido sale `≥`, y si ninguno lo tiene el campo no aparece.
+
 ## 1.7.0
 
 ### Arreglado

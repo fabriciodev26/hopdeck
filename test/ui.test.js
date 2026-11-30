@@ -569,6 +569,26 @@ test('estadísticas: la fila del título muestra MSGS │ TOK │ TOOLS │ mode
   } finally { await estrecho.close(); }
 });
 
+test('estadísticas: con un modelo de precio conocido la fila del título añade COST ≈ entre TOK y TOOLS, y ≥ si falta algún mensaje por valorar', opts, async () => {
+  const root = tmp('hopdeck-ui-cost-');
+  const fx = makeFixture(root, [{ name: 'alpha', sessions: [
+    // (1200×4 + 300×20 + 2 000 000×4×0,05) / 1e6 = 0,41 $ con Opus 5.5
+    { id: 'e1', first: 'primer mensaje', ai: 'Sesión uno', assistant: 'hecho', usage: { input_tokens: 1200, output_tokens: 300, cache_read_input_tokens: 2000000 }, model: 'claude-opus-5-5', tools: 2, ageH: 1 },
+    { id: 'e2', first: 'otro mensaje', ai: 'Sesión dos', assistant: 'hecho', usage: { input_tokens: 10, output_tokens: 10 }, model: 'claude-opus-4-5-20251101', ageH: 2 },
+  ] }]);
+  const arriba = (h) => h.lines()[0].slice(37);
+  const h = launchHub({ root, fx, cwd: fx.cwds.alpha, cols: 140 });
+  try {
+    await h.waitFor(/Sesión dos/, 'lista');
+    const uno = h.find('Sesión uno'); h.mouse(35, 5, uno.y);
+    await h.waitFor(/COST/, 'coste en la vista previa', 8000);
+    assert.match(arriba(h), /MSGS 2 │ TOK 2M │ COST ≈\$0\.41 │ TOOLS 2 │ opus/, 'entre los tokens y las herramientas');
+    const dos = h.find('Sesión dos'); h.mouse(35, 5, dos.y);
+    await h.waitFor(/MSGS 2.*TOK 20/, 'otra conversación', 8000);
+    assert.doesNotMatch(arriba(h), /COST/, 'un modelo sin precio conocido no inventa un coste');
+  } finally { await h.close(); }
+});
+
 // ───────────── barra inferior ─────────────
 test('barra inferior: [tecla] descripción, cambia con el foco y resume proyectos y chats a la derecha', opts, async () => {
   const root = tmp('hopdeck-ui-barra-');

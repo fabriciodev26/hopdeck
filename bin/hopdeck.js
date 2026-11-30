@@ -1677,19 +1677,23 @@ function chatStats(file) {
   return e.sum;
 }
 
-/** Campos de las estadísticas, de más a menos importante: se muestran los que quepan, siempre en este orden: MSGS │ TOK │ TOOLS │ modelo. */
+/**
+ * Campos de las estadísticas, de más a menos importante: se muestran los que quepan, siempre en este orden: MSGS │ TOK │ COST │ TOOLS │ modelo.
+ * COST es el equivalente a precio de API de los tokens de la conversación (≈), o un mínimo (≥) si hay mensajes de modelos sin precio conocido.
+ */
 function statFields(sum) {
   if (sum === undefined) return [];
   if (sum === null) return [{ t: '…', c: C.dim, o: 0 }];
   return [
     { t: 'MSGS ' + sum.msgs, c: C.accent, o: 0 },
     sum.tok ? { t: 'TOK ' + stats.fmtNum(sum.tok), c: C.ok, o: 1 } : null,
-    sum.model ? { t: stats.modelShort(sum.model), c: C.brand + C.bold, o: 3 } : null,
-    sum.tools ? { t: 'TOOLS ' + sum.tools, c: C.warn, o: 2 } : null,
+    sum.usd != null ? { t: 'COST ' + (sum.usdPartial ? '≥' : '≈') + stats.fmtUsd(sum.usd), c: C.text, o: 2 } : null,
+    sum.model ? { t: stats.modelShort(sum.model), c: C.brand + C.bold, o: 4 } : null,
+    sum.tools ? { t: 'TOOLS ' + sum.tools, c: C.warn, o: 3 } : null,
   ].filter(Boolean);
 }
 
-/** Título del panel del chat: proyecto › conversación  ⎇ rama, y a la derecha MSGS │ TOK │ TOOLS │ modelo (los que quepan). */
+/** Título del panel del chat: proyecto › conversación  ⎇ rama, y a la derecha MSGS │ TOK │ COST │ TOOLS │ modelo (los que quepan). */
 function headerRow(sh, width, sum) {
   if (!sh) return ' '.repeat(width);
   const left = [[' ' + sh.project, C.accent + C.bold], [' › ' + sh.title, C.text], [sh.branch ? '   ⎇ ' + sh.branch : '', C.dim]];
