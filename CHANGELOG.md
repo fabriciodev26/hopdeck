@@ -2,6 +2,8 @@
 
 ## Sin publicar
 
+## 1.7.0
+
 ### Arreglado
 - En Windows, los lanzadores `.cmd` y `.bat` de Claude y Codex manejan rutas con espacios. Al cerrar un chat integrado, también se detienen sus procesos hijos.
 - Los atajos de PowerShell conservan la codificación del perfil y solo abren Hopdeck en una consola interactiva. En macOS y Linux, la instalación de atajos respeta las rutas de configuración del shell.
