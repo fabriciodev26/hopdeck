@@ -16,5 +16,6 @@
 5. Textos de la interfaz en español **y** en inglés (`lib/i18n.js`): si añades uno, añade los dos.
 6. Seguridad: lo que viene del historial es **entrada no fiable**. Pásalo siempre por `fit()`/`clean()` antes de dibujarlo, y no uses nombres de archivo temporales predecibles. Ver `SECURITY.md`.
 7. Capturas del README: `npm run screenshots` las regenera con datos de ejemplo (nunca con tu historial real).
+8. Rendimiento: `npm run bench -- --quick` mide el arranque y la respuesta de la interfaz con historiales de ejemplo y guarda `bench-results.json`.
 
 Al contribuir aceptas que tu aportación se publique bajo la licencia MIT del proyecto.

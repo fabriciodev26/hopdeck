@@ -54,6 +54,19 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: npm install --no-audit --no-fund
+      - name: Instalar tmux en Linux
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tmux
+      - name: Instalar tmux en macOS
+        if: matrix.os == 'macos-latest'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: brew install tmux
+      - name: Comprobar la versión de tmux
+        if: runner.os != 'Windows'
+        run: node -e "const {canUseTmux, parseTmuxVersion} = require('./lib/tmux'); const version = require('node:child_process').execFileSync('tmux', ['-V'], {encoding:'utf8'}); console.log(version.trim()); if (!canUseTmux({}, parseTmuxVersion(version))) throw new Error('Se requiere tmux 3.1 o superior');"
       - name: Pruebas y diagnóstico
         shell: bash
         run: |
@@ -62,6 +75,37 @@ jobs:
           test_status=${PIPESTATUS[0]}
           node scripts/report-test-results.js "$test_status"
           exit "$test_status"
+
+  bench:
+    if: >-
+      github.ref != 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/codex/')))
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os == 'macos-latest' && 'macos-26-intel' || matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - name: Medir el rendimiento
+        shell: bash
+        env:
+          HOPDECK_BENCH_TIMEOUT_MS: '60000'
+          BENCH_OS: ${{ matrix.os }}
+        run: node scripts/ci-bench.js --quick --out bench-results.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.os }}
+          path: bench-results.json
+          retention-days: 14
+          if-no-files-found: error
 
   audit:
     name: audit y paquete
@@ -78,4 +122,4 @@ jobs:
       - name: El paquete incluye lo necesario
         run: |
           npm pack --dry-run --json > pack.json
-          node -e "const f=require('./pack.json')[0].files.map((x)=>x.path); for (const p of ['bin/hopdeck.js','lib/provider-setup.js','lib/links.js','lib/welcome.js','lib/i18n.js','lib/style.js','LICENSE','README.md']) if (!f.includes(p)) { console.error('Falta en el paquete: '+p); process.exit(1); } console.log(f.length+' archivos en el paquete')"
+          node scripts/check-pack.js pack.json
